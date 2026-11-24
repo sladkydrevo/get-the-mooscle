@@ -1,6 +1,7 @@
 from config import logger, settings as cfg
+from sqlalchemy.exc import SQLAlchemyError
 
-from get_data_from_db import clean_and_merge_foods, get_table_data
+from get_data_from_db import get_food_items
 from db.create_connection import engine
 
 from flask import Flask, render_template, request, flash, redirect, session
@@ -9,9 +10,15 @@ app = Flask(__name__)
 app.secret_key = cfg.flask.secret_key.get_secret_value()
 app.config["SESSION_TYPE"] = cfg.flask.session_type
 
-table_data: dict[str, dict[str, list]] = get_table_data(engine)
-foods = clean_and_merge_foods(table_data, sort_by="name", none_char="-")
-print(foods)
+def load_foods() -> list[dict]:
+    try:
+        return get_food_items(engine, none_char="-")
+    except SQLAlchemyError as e:
+        logger.warning(f"Database unavailable ({e.__class__.__name__}), starting with no foods")
+        return []
+
+
+foods = load_foods()
 
 _ATTRIBUTES = [
     "id",
