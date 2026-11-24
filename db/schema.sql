@@ -1,108 +1,434 @@
-CREATE DATABASE IF NOT EXISTS foodies;
-USE foodies;
+-- getTheMooscle / mooscle
+-- MySQL 8.0.16+
+--
+-- REFERENCE ONLY. The real schema lives in db/models.py and is applied with
+-- Alembic (`uv run alembic upgrade head`, or ./ingest.sh). This file is a
+-- readable copy of the database at the latest migration, kept in sync by hand:
+-- update it whenever a migration is added.
+--
+-- In sync with migration: c6d8c01f8a8b (add extra heart nutrient to users)
+--
+-- Design choices:
+--   * food_items stores both ordinary foods and user-created meals.
+--   * Nutrient values are per 100 g or 100 ml, according to basis.
+--   * NULL nutrient values mean "unknown"; 0 means "known to be zero".
+--   * Journal entries reference a catalog item and store the consumed quantity.
+--   * Journal nutrition is LIVE: editing a food/meal updates old journal totals too.
+--     Editing an old journal entry's quantity/item is also supported.
+--   * Workout CSV: one row = one set; weight is kg, distance is metres,
+--     set seconds are per-set duration, session duration is total duration.
+--
+-- This is a practical v1 schema. It deliberately avoids snapshots, import staging,
+-- exercise catalogues, nested recipes, and other features that can be added later.
 
-CREATE TABLE IF NOT EXISTS meals (
-    id INT AUTO_INCREMENT PRIMARY KEY,
-    name VARCHAR(255) NOT NULL,
+CREATE DATABASE IF NOT EXISTS mooscle
+    CHARACTER SET utf8mb4
+    COLLATE utf8mb4_0900_ai_ci;
 
-    meal_type ENUM(
-        "breakfast",
-        "main",
-        "snack",
-        "side",
-        "drink",
-        "other"
-    ) NOT NULL DEFAULT "other",
+USE mooscle;
 
-    company VARCHAR(255),
-    
-    kcal SMALLINT UNSIGNED,
-    fats DECIMAL(6,2),
-    protein DECIMAL(6,2),
-    carbs DECIMAL(6,2),
-    fiber DECIMAL(6,2),
+-- ---------------------------------------------------------------------------
+-- Users
+-- ---------------------------------------------------------------------------
 
-    default_servings DECIMAL(6,2) NOT NULL DEFAULT 1
-);
+CREATE TABLE users (
+    id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    name            VARCHAR(100) NOT NULL,
+    nickname        VARCHAR(40) NOT NULL,
+    email           VARCHAR(255) NOT NULL,
+    password_hash   VARCHAR(255) NOT NULL,
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    ON UPDATE CURRENT_TIMESTAMP,
+    -- Home page: the optional 8th small heart. NULL = not picked, heart hidden.
+    extra_heart_nutrient VARCHAR(40) NULL,
 
+    UNIQUE KEY uq_users_email (email),
+    UNIQUE KEY uq_users_nickname (nickname),
 
-CREATE TABLE IF NOT EXISTS ingredients (
-    id INT AUTO_INCREMENT PRIMARY KEY,
-    name VARCHAR(255) NOT NULL,
+    -- Must be one of the 41 nutrient columns on food_items (NUTRIENT_CODES in
+    -- db/models.py). Adding a nutrient column means updating this list too.
+    CONSTRAINT chk_users_extra_heart_nutrient
+        CHECK (
+            extra_heart_nutrient IS NULL OR extra_heart_nutrient IN (
+                'kcal', 'kj', 'protein_g', 'carbohydrates_g', 'sugar_g', 'fibre_g',
+                'fat_g', 'saturated_fat_g', 'monounsaturated_fat_g', 'polyunsaturated_fat_g',
+                'trans_fat_g', 'omega3_g', 'omega6_g', 'omega9_g', 'cholesterol_mg',
+                'salt_g', 'sodium_mg', 'alcohol_g',
+                'vitamin_a_ug', 'vitamin_d_ug', 'vitamin_e_mg', 'vitamin_k_ug', 'vitamin_c_mg',
+                'vitamin_b1_mg', 'vitamin_b2_mg', 'vitamin_b3_mg', 'vitamin_b5_mg',
+                'vitamin_b6_mg', 'vitamin_b7_ug', 'vitamin_b9_ug', 'vitamin_b12_ug',
+                'calcium_mg', 'phosphorus_mg', 'magnesium_mg', 'potassium_mg',
+                'iron_mg', 'zinc_mg', 'iodine_ug', 'selenium_ug', 'copper_mg',
+                'caffeine_mg'
+            )
+        )
+) ENGINE=InnoDB;
 
-    kcal SMALLINT UNSIGNED,
-    fats DECIMAL(6,2),
-    protein DECIMAL(6,2),
-    carbs DECIMAL(6,2),
-    fiber DECIMAL(6,2)
-);
+-- ---------------------------------------------------------------------------
+-- Food catalogue
+-- A row is either a regular food or a custom meal. This keeps search,
+-- favourites, and journal references simple.
+-- ---------------------------------------------------------------------------
 
+CREATE TABLE food_items (
+    id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    item_type       ENUM('food', 'meal') NOT NULL DEFAULT 'food',
+    name            VARCHAR(255) NOT NULL,
+    brand           VARCHAR(255) NULL,
 
-CREATE TABLE IF NOT EXISTS meal_ingredients (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+    source          ENUM('open_food_facts', 'user', 'system') NOT NULL DEFAULT 'user',
+    owner_user_id   BIGINT UNSIGNED NULL,
+    visibility      ENUM('private', 'public') NOT NULL DEFAULT 'private',
 
-    meal_id INT NOT NULL,
-    ingredient_id INT NULL,
+    barcode         VARCHAR(32) NULL,
+    off_synced_at   DATETIME NULL,
+    -- Copy of barcode for OFF rows only, so the unique key below applies just to OFF.
+    off_barcode     VARCHAR(32) AS (IF(source = 'open_food_facts', barcode, NULL)) STORED,
 
-    ingredient_name VARCHAR(255) NOT NULL,
+    -- Nutrition is expressed per 100 g or 100 ml.
+    nutrition_basis ENUM('100g', '100ml') NOT NULL DEFAULT '100g',
+    serving_size    DECIMAL(9,2) NULL,
+    serving_unit    ENUM('g', 'ml') NULL,
+    serving_label   VARCHAR(60) NULL,
 
-    amount DECIMAL(8,2) NOT NULL,
-    unit VARCHAR(30) NOT NULL,
+    -- Used for custom meals/recipes.
+    meal_type       ENUM('breakfast', 'main', 'snack', 'side', 'drink', 'other') NULL,
+    recipe          TEXT NULL,
+    ingredients_text TEXT NULL,
+    info            TEXT NULL,
+    image_url       VARCHAR(1000) NULL,
+
+    -- For a meal, these can be calculated from its ingredients by the app.
+    vegetarian_status ENUM('vegan', 'vegetarian', 'non_vegetarian', 'unknown')
+                      NOT NULL DEFAULT 'unknown',
+
+    -- Energy and macros (per 100 g/ml).
+    kcal                DECIMAL(9,2) NULL,
+    kj                  DECIMAL(9,2) NULL,
+    protein_g           DECIMAL(9,3) NULL,
+    carbohydrates_g     DECIMAL(9,3) NULL,
+    sugar_g             DECIMAL(9,3) NULL,
+    fibre_g             DECIMAL(9,3) NULL,
+    fat_g               DECIMAL(9,3) NULL,
+    saturated_fat_g     DECIMAL(9,3) NULL,
+    monounsaturated_fat_g DECIMAL(9,3) NULL,
+    polyunsaturated_fat_g DECIMAL(9,3) NULL,
+    trans_fat_g         DECIMAL(9,3) NULL,
+    omega3_g            DECIMAL(9,3) NULL,
+    omega6_g            DECIMAL(9,3) NULL,
+    omega9_g            DECIMAL(9,3) NULL,
+    cholesterol_mg      DECIMAL(9,3) NULL,
+    salt_g              DECIMAL(9,3) NULL,
+    sodium_mg           DECIMAL(9,3) NULL,
+    alcohol_g           DECIMAL(9,3) NULL,
+
+    -- Vitamins.
+    vitamin_a_ug        DECIMAL(9,3) NULL,
+    vitamin_d_ug        DECIMAL(9,3) NULL,
+    vitamin_e_mg        DECIMAL(9,3) NULL,
+    vitamin_k_ug        DECIMAL(9,3) NULL,
+    vitamin_c_mg        DECIMAL(9,3) NULL,
+    vitamin_b1_mg       DECIMAL(9,3) NULL,
+    vitamin_b2_mg       DECIMAL(9,3) NULL,
+    vitamin_b3_mg       DECIMAL(9,3) NULL,
+    vitamin_b5_mg       DECIMAL(9,3) NULL,
+    vitamin_b6_mg       DECIMAL(9,3) NULL,
+    vitamin_b7_ug       DECIMAL(9,3) NULL,
+    vitamin_b9_ug       DECIMAL(9,3) NULL,
+    vitamin_b12_ug      DECIMAL(9,3) NULL,
+
+    -- Minerals.
+    calcium_mg          DECIMAL(9,3) NULL,
+    phosphorus_mg       DECIMAL(9,3) NULL,
+    magnesium_mg        DECIMAL(9,3) NULL,
+    potassium_mg        DECIMAL(9,3) NULL,
+    iron_mg             DECIMAL(9,3) NULL,
+    zinc_mg             DECIMAL(9,3) NULL,
+    iodine_ug           DECIMAL(9,3) NULL,
+    selenium_ug         DECIMAL(9,3) NULL,
+    copper_mg           DECIMAL(9,3) NULL,
+
+    caffeine_mg         DECIMAL(9,3) NULL,
+
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    ON UPDATE CURRENT_TIMESTAMP,
+    deleted_at      DATETIME NULL,
+
+    -- An OFF product is imported only once. User foods may share barcodes
+    -- (each user can make their own version of a product).
+    UNIQUE KEY uq_food_items_off_barcode (off_barcode),
+    KEY ix_food_items_barcode (barcode),
+    KEY ix_food_items_name (name),
+    KEY ix_food_items_owner (owner_user_id),
+    KEY ix_food_items_type_visibility (item_type, visibility),
+    FULLTEXT KEY ft_food_items_search (name, brand),
+
+    -- No cascade on purpose: a user's foods are referenced by journal entries
+    -- and meals (possibly other users'), so account deletion is an app
+    -- procedure (see implementation note 7).
+    CONSTRAINT fk_food_items_owner
+        FOREIGN KEY (owner_user_id) REFERENCES users(id),
+
+    CONSTRAINT chk_food_items_owner
+        CHECK (
+            (source = 'user' AND owner_user_id IS NOT NULL)
+            OR
+            (source IN ('open_food_facts', 'system')
+             AND owner_user_id IS NULL AND visibility = 'public')
+        ),
+    CONSTRAINT chk_food_items_serving
+        CHECK (serving_size IS NULL OR serving_size > 0),
+    CONSTRAINT chk_food_items_nutrition_basis
+        CHECK (
+            (serving_size IS NULL AND serving_unit IS NULL)
+            OR
+            (serving_size IS NOT NULL AND
+             ((nutrition_basis = '100g' AND serving_unit = 'g')
+              OR (nutrition_basis = '100ml' AND serving_unit = 'ml')))
+        ),
+    CONSTRAINT chk_food_items_meal_type
+        CHECK (item_type = 'meal' OR meal_type IS NULL)
+) ENGINE=InnoDB;
+
+-- ---------------------------------------------------------------------------
+-- Ingredients for custom meals.
+-- V1 intentionally allows a meal to contain regular foods, not other meals.
+-- The application must enforce item_type='meal' for meal_id and 'food'
+-- for food_id; MySQL foreign keys cannot enforce that cross-row condition.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE meal_ingredients (
+    id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    meal_id         BIGINT UNSIGNED NOT NULL,
+    food_id         BIGINT UNSIGNED NOT NULL,
+    position        SMALLINT UNSIGNED NOT NULL DEFAULT 1,
+    quantity        DECIMAL(10,3) NOT NULL,
+    unit            ENUM('g', 'ml', 'serving') NOT NULL DEFAULT 'g',
+    note            VARCHAR(255) NULL,
+
+    KEY ix_meal_ingredients_food (food_id),
+    KEY ix_meal_ingredients_meal (meal_id, position),
 
     CONSTRAINT fk_meal_ingredients_meal
-        FOREIGN KEY (meal_id)
-        REFERENCES meals(id),
+        FOREIGN KEY (meal_id) REFERENCES food_items(id) ON DELETE CASCADE,
+    CONSTRAINT fk_meal_ingredients_food
+        FOREIGN KEY (food_id) REFERENCES food_items(id),
+    CONSTRAINT chk_meal_ingredients_quantity CHECK (quantity > 0),
+    CONSTRAINT chk_meal_ingredients_not_self CHECK (meal_id <> food_id)
+) ENGINE=InnoDB;
 
-    CONSTRAINT fk_meal_ingredients_ingredient
-        FOREIGN KEY (ingredient_id)
-        REFERENCES ingredients(id)
-);
+-- ---------------------------------------------------------------------------
+-- Allergens
+-- Store allergen declarations on regular foods. Meal allergens are derived
+-- from the ingredients in the application (or a view).
+-- ---------------------------------------------------------------------------
 
+CREATE TABLE allergens (
+    id          TINYINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    code        VARCHAR(40) NOT NULL,
+    name        VARCHAR(100) NOT NULL,
+    UNIQUE KEY uq_allergens_code (code)
+) ENGINE=InnoDB;
 
-CREATE TABLE IF NOT EXISTS daily_entries (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+CREATE TABLE food_allergens (
+    food_id     BIGINT UNSIGNED NOT NULL,
+    allergen_id TINYINT UNSIGNED NOT NULL,
+    presence    ENUM('contains', 'may_contain') NOT NULL DEFAULT 'contains',
 
-    date DATE NOT NULL,
+    PRIMARY KEY (food_id, allergen_id),
+    CONSTRAINT fk_food_allergens_food
+        FOREIGN KEY (food_id) REFERENCES food_items(id) ON DELETE CASCADE,
+    CONSTRAINT fk_food_allergens_allergen
+        FOREIGN KEY (allergen_id) REFERENCES allergens(id)
+) ENGINE=InnoDB;
 
-    ingredient_id INT NULL,
-    meal_id INT NULL,
+-- ---------------------------------------------------------------------------
+-- Favourites
+-- ---------------------------------------------------------------------------
 
-    amount DECIMAL(6,3) NOT NULL DEFAULT 1,
-    unit VARCHAR(30) NOT NULL,
+CREATE TABLE favorites (
+    user_id     BIGINT UNSIGNED NOT NULL,
+    food_item_id BIGINT UNSIGNED NOT NULL,
+    created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
-    CONSTRAINT fk_daily_entries_ingredient
-        FOREIGN KEY (ingredient_id)
-        REFERENCES ingredients(id),
+    PRIMARY KEY (user_id, food_item_id),
+    CONSTRAINT fk_favorites_user
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT fk_favorites_item
+        FOREIGN KEY (food_item_id) REFERENCES food_items(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
 
-    CONSTRAINT fk_daily_entries_meal
-        FOREIGN KEY (meal_id)
-        REFERENCES meals(id),
+-- ---------------------------------------------------------------------------
+-- Food journal
+-- A user can create any number of named groups for a date (e.g. Breakfast,
+-- Lunch, Snack). Entries can be edited or deleted for past dates as well.
+-- ---------------------------------------------------------------------------
 
-    CONSTRAINT chk_daily_entry_source
-        CHECK (
-            (ingredient_id IS NOT NULL AND meal_id IS NULL)
-            OR
-            (ingredient_id IS NULL AND meal_id IS NOT NULL)
-        )
-);
+CREATE TABLE journal_meals (
+    id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    user_id     BIGINT UNSIGNED NOT NULL,
+    journal_date DATE NOT NULL,
+    name        VARCHAR(80) NOT NULL,
+    position    SMALLINT UNSIGNED NOT NULL DEFAULT 1,
+    created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
+    KEY ix_journal_meals_user_date (user_id, journal_date),
+    CONSTRAINT fk_journal_meals_user
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
 
-CREATE TABLE IF NOT EXISTS daily_entry_ingredients (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+CREATE TABLE daily_entries (
+    id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    journal_meal_id BIGINT UNSIGNED NOT NULL,
+    food_item_id    BIGINT UNSIGNED NOT NULL,
+    position        SMALLINT UNSIGNED NOT NULL DEFAULT 1,
+    quantity        DECIMAL(10,3) NOT NULL,
+    unit            ENUM('g', 'ml', 'serving') NOT NULL DEFAULT 'g',
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    ON UPDATE CURRENT_TIMESTAMP,
 
-    daily_entry_id INT NOT NULL,
-    ingredient_id INT NULL,
+    KEY ix_daily_entries_food_item (food_item_id),
+    KEY ix_daily_entries_journal_meal (journal_meal_id),
 
-    ingredient_name VARCHAR(255) NOT NULL,
+    CONSTRAINT fk_daily_entries_journal_meal
+        FOREIGN KEY (journal_meal_id) REFERENCES journal_meals(id)
+        ON DELETE CASCADE,
+    CONSTRAINT fk_daily_entries_food_item
+        FOREIGN KEY (food_item_id) REFERENCES food_items(id),
+    CONSTRAINT chk_daily_entries_quantity CHECK (quantity > 0)
+) ENGINE=InnoDB;
 
-    amount DECIMAL(8,2) NOT NULL,
-    unit VARCHAR(30) NOT NULL,
+-- ---------------------------------------------------------------------------
+-- Nutrient targets.
+-- Keep this table small and user-configurable. The app defines which
+-- nutrient codes are valid and maps them to food_items columns.
+-- ---------------------------------------------------------------------------
 
-    CONSTRAINT fk_daily_entry_ingredients_entry
-        FOREIGN KEY (daily_entry_id)
-        REFERENCES daily_entries(id),
+CREATE TABLE user_nutrient_targets (
+    user_id         BIGINT UNSIGNED NOT NULL,
+    nutrient_code   VARCHAR(40) NOT NULL,
+    target_value    DECIMAL(12,3) NOT NULL,
+    target_type     ENUM('minimum', 'maximum', 'exact') NOT NULL DEFAULT 'minimum',
 
-    CONSTRAINT fk_daily_entry_ingredients_ingredient
-        FOREIGN KEY (ingredient_id)
-        REFERENCES ingredients(id)
-);
+    PRIMARY KEY (user_id, nutrient_code),
+    CONSTRAINT fk_user_nutrient_targets_user
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- ---------------------------------------------------------------------------
+-- Optional body measurements. No requirement to log bodyweight.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE body_logs (
+    id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    user_id         BIGINT UNSIGNED NOT NULL,
+    log_date        DATE NOT NULL,
+    weight_kg       DECIMAL(6,2) NULL,
+    body_fat_pct    DECIMAL(5,2) NULL,
+    note            VARCHAR(500) NULL,
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    KEY ix_body_logs_user_date (user_id, log_date),
+    CONSTRAINT fk_body_logs_user
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT chk_body_logs_weight CHECK (weight_kg IS NULL OR weight_kg > 0),
+    CONSTRAINT chk_body_logs_body_fat
+        CHECK (body_fat_pct IS NULL OR body_fat_pct BETWEEN 0 AND 100)
+) ENGINE=InnoDB;
+
+-- ---------------------------------------------------------------------------
+-- Training journal
+-- One workout session contains ordered exercises; each exercise contains
+-- ordered sets. A set can have reps, weight, distance and/or duration.
+-- CSV import: one row becomes one workout_sets row.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE workout_sessions (
+    id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    user_id         BIGINT UNSIGNED NOT NULL,
+    workout_date    DATE NOT NULL,
+    workout_name    VARCHAR(150) NULL,
+    duration_seconds INT UNSIGNED NULL,
+    source          ENUM('csv_import', 'manual') NOT NULL DEFAULT 'manual',
+    notes           TEXT NULL,
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    ON UPDATE CURRENT_TIMESTAMP,
+
+    KEY ix_workout_sessions_user_date (user_id, workout_date),
+    CONSTRAINT fk_workout_sessions_user
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE workout_exercises (
+    id                  BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    workout_session_id  BIGINT UNSIGNED NOT NULL,
+    exercise_name       VARCHAR(150) NOT NULL,
+    exercise_order      SMALLINT UNSIGNED NOT NULL DEFAULT 1,
+
+    KEY ix_workout_exercises_session (workout_session_id, exercise_order),
+    CONSTRAINT fk_workout_exercises_session
+        FOREIGN KEY (workout_session_id) REFERENCES workout_sessions(id)
+        ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE workout_sets (
+    id                  BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    workout_exercise_id BIGINT UNSIGNED NOT NULL,
+    set_order           SMALLINT UNSIGNED NOT NULL,
+    weight_kg           DECIMAL(9,3) NULL,
+    reps                SMALLINT UNSIGNED NULL,
+    distance_m          DECIMAL(12,3) NULL,
+    seconds             INT UNSIGNED NULL,
+    is_warmup           BOOLEAN NOT NULL DEFAULT FALSE,
+    notes               VARCHAR(500) NULL,
+
+    KEY ix_workout_sets_exercise (workout_exercise_id, set_order),
+    CONSTRAINT fk_workout_sets_exercise
+        FOREIGN KEY (workout_exercise_id) REFERENCES workout_exercises(id)
+        ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- ---------------------------------------------------------------------------
+-- Seed: EU's 14 regulated allergen groups.
+-- ---------------------------------------------------------------------------
+
+INSERT INTO allergens (code, name) VALUES
+    ('gluten_cereals', 'Cereals containing gluten'),
+    ('crustaceans', 'Crustaceans'),
+    ('eggs', 'Eggs'),
+    ('fish', 'Fish'),
+    ('peanuts', 'Peanuts'),
+    ('soybeans', 'Soybeans'),
+    ('milk', 'Milk'),
+    ('nuts', 'Tree nuts'),
+    ('celery', 'Celery'),
+    ('mustard', 'Mustard'),
+    ('sesame', 'Sesame'),
+    ('sulphites', 'Sulphur dioxide and sulphites'),
+    ('lupin', 'Lupin'),
+    ('molluscs', 'Molluscs')
+ON DUPLICATE KEY UPDATE name = VALUES(name);
+
+-- Notes for implementation:
+-- 1. Validate that meal_ingredients.meal_id points to item_type='meal' and
+--    food_id points to item_type='food'; also prevent ingredients cycles.
+-- 2. Validate that daily_entries.unit is compatible with nutrition_basis:
+--    g for 100g items, ml for 100ml items; 'serving' uses serving_size.
+-- 3. Calculate meal nutrition from meal_ingredients when a recipe is saved.
+--    Save the resulting totals into the meal's nutrient columns.
+-- 4. Calculate journal totals from current food_items nutrient values and
+--    entry quantities. Since this v1 has no nutrition snapshots, changing a
+--    catalogue item's nutrition changes historical journal totals as well.
+-- 5. For CSV import, group rows into sessions and exercises, then insert each
+--    row as a set. Preserve exercise order from the CSV row order if the CSV
+--    does not contain an explicit exercise_order column.
+-- 6. Hash passwords in the application; never store plaintext passwords.
+-- 7. Account deletion: food_items.owner_user_id does not cascade. Before
+--    deleting a user, the app must handle their foods: hard-delete private
+--    ones nobody else uses, and soft-delete (deleted_at) or reassign the rest.
+-- 8. Ordering columns (position, exercise_order, set_order) are not unique,
+--    so items can be inserted and reordered freely; the app sorts by them.
