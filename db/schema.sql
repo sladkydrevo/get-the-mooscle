@@ -46,7 +46,7 @@ CREATE TABLE users (
     UNIQUE KEY uq_users_email (email),
     UNIQUE KEY uq_users_nickname (nickname),
 
-    -- Must be one of the 41 nutrient columns on food_items (NUTRIENT_CODES in
+    -- Must be one of the 40 nutrient columns on food_items (NUTRIENT_CODES in
     -- db/models.py). Adding a nutrient column means updating this list too.
     CONSTRAINT chk_users_extra_heart_nutrient
         CHECK (
@@ -54,7 +54,7 @@ CREATE TABLE users (
                 'kcal', 'kj', 'protein_g', 'carbohydrates_g', 'sugar_g', 'fibre_g',
                 'fat_g', 'saturated_fat_g', 'monounsaturated_fat_g', 'polyunsaturated_fat_g',
                 'trans_fat_g', 'omega3_g', 'omega6_g', 'omega9_g', 'cholesterol_mg',
-                'salt_g', 'sodium_mg', 'alcohol_g',
+                'salt_g', 'sodium_mg',
                 'vitamin_a_ug', 'vitamin_d_ug', 'vitamin_e_mg', 'vitamin_k_ug', 'vitamin_c_mg',
                 'vitamin_b1_mg', 'vitamin_b2_mg', 'vitamin_b3_mg', 'vitamin_b5_mg',
                 'vitamin_b6_mg', 'vitamin_b7_ug', 'vitamin_b9_ug', 'vitamin_b12_ug',
@@ -88,13 +88,15 @@ CREATE TABLE food_items (
 
     -- Nutrition is expressed per 100 g or 100 ml.
     nutrition_basis ENUM('100g', '100ml') NOT NULL DEFAULT '100g',
-    serving_size    DECIMAL(9,2) NULL,
-    serving_unit    ENUM('g', 'ml') NULL,
-    serving_label   VARCHAR(60) NULL,
+    -- One portion, e.g. 45 g for a bar. Per-portion values are calculated from it.
+    portion_size    DECIMAL(9,2) NULL,
+    portion_unit    ENUM('g', 'ml') NULL,
+    portion_label   VARCHAR(60) NULL,
 
     -- Used for custom meals/recipes.
     meal_type       ENUM('breakfast', 'main', 'snack', 'side', 'drink', 'other') NULL,
-    recipe          TEXT NULL,
+    -- Ordered list of step texts, e.g. ["Boil water.", "Add pasta."].
+    recipe_steps    JSON NULL,
     ingredients_text TEXT NULL,
     info            TEXT NULL,
     image_url       VARCHAR(1000) NULL,
@@ -121,7 +123,6 @@ CREATE TABLE food_items (
     cholesterol_mg      DECIMAL(9,3) NULL,
     salt_g              DECIMAL(9,3) NULL,
     sodium_mg           DECIMAL(9,3) NULL,
-    alcohol_g           DECIMAL(9,3) NULL,
 
     -- Vitamins.
     vitamin_a_ug        DECIMAL(9,3) NULL,
@@ -178,18 +179,20 @@ CREATE TABLE food_items (
             (source IN ('open_food_facts', 'system')
              AND owner_user_id IS NULL AND visibility = 'public')
         ),
-    CONSTRAINT chk_food_items_serving
-        CHECK (serving_size IS NULL OR serving_size > 0),
+    CONSTRAINT chk_food_items_portion
+        CHECK (portion_size IS NULL OR portion_size > 0),
     CONSTRAINT chk_food_items_nutrition_basis
         CHECK (
-            (serving_size IS NULL AND serving_unit IS NULL)
+            (portion_size IS NULL AND portion_unit IS NULL)
             OR
-            (serving_size IS NOT NULL AND
-             ((nutrition_basis = '100g' AND serving_unit = 'g')
-              OR (nutrition_basis = '100ml' AND serving_unit = 'ml')))
+            (portion_size IS NOT NULL AND
+             ((nutrition_basis = '100g' AND portion_unit = 'g')
+              OR (nutrition_basis = '100ml' AND portion_unit = 'ml')))
         ),
     CONSTRAINT chk_food_items_meal_type
-        CHECK (item_type = 'meal' OR meal_type IS NULL)
+        CHECK (item_type = 'meal' OR meal_type IS NULL),
+    CONSTRAINT chk_food_items_recipe_steps
+        CHECK (recipe_steps IS NULL OR JSON_TYPE(recipe_steps) = 'ARRAY')
 ) ENGINE=InnoDB;
 
 -- ---------------------------------------------------------------------------
@@ -205,7 +208,7 @@ CREATE TABLE meal_ingredients (
     food_id         BIGINT UNSIGNED NOT NULL,
     position        SMALLINT UNSIGNED NOT NULL DEFAULT 1,
     quantity        DECIMAL(10,3) NOT NULL,
-    unit            ENUM('g', 'ml', 'serving') NOT NULL DEFAULT 'g',
+    unit            ENUM('g', 'ml', 'portion') NOT NULL DEFAULT 'g',
     note            VARCHAR(255) NULL,
 
     KEY ix_meal_ingredients_food (food_id),
@@ -217,6 +220,22 @@ CREATE TABLE meal_ingredients (
         FOREIGN KEY (food_id) REFERENCES food_items(id),
     CONSTRAINT chk_meal_ingredients_quantity CHECK (quantity > 0),
     CONSTRAINT chk_meal_ingredients_not_self CHECK (meal_id <> food_id)
+) ENGINE=InnoDB;
+
+-- A user's correction of one nutrient of an ingredient, for this meal only.
+-- value is per 100 g / 100 ml of the ingredient (its nutrition_basis), so it
+-- scales with quantity. No row = use the ingredient's own value.
+-- nutrient_code must be one of NUTRIENT_CODES in db/models.py (checked by the app).
+CREATE TABLE meal_ingredient_overrides (
+    meal_ingredient_id BIGINT UNSIGNED NOT NULL,
+    nutrient_code   VARCHAR(40) NOT NULL,
+    value           DECIMAL(9,3) NOT NULL,
+
+    PRIMARY KEY (meal_ingredient_id, nutrient_code),
+
+    CONSTRAINT fk_meal_ingredient_overrides_ingredient
+        FOREIGN KEY (meal_ingredient_id) REFERENCES meal_ingredients(id) ON DELETE CASCADE,
+    CONSTRAINT chk_meal_ingredient_overrides_value CHECK (value >= 0)
 ) ENGINE=InnoDB;
 
 -- ---------------------------------------------------------------------------
@@ -285,7 +304,7 @@ CREATE TABLE daily_entries (
     food_item_id    BIGINT UNSIGNED NOT NULL,
     position        SMALLINT UNSIGNED NOT NULL DEFAULT 1,
     quantity        DECIMAL(10,3) NOT NULL,
-    unit            ENUM('g', 'ml', 'serving') NOT NULL DEFAULT 'g',
+    unit            ENUM('g', 'ml', 'portion') NOT NULL DEFAULT 'g',
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
                     ON UPDATE CURRENT_TIMESTAMP,
@@ -417,8 +436,9 @@ ON DUPLICATE KEY UPDATE name = VALUES(name);
 -- 1. Validate that meal_ingredients.meal_id points to item_type='meal' and
 --    food_id points to item_type='food'; also prevent ingredients cycles.
 -- 2. Validate that daily_entries.unit is compatible with nutrition_basis:
---    g for 100g items, ml for 100ml items; 'serving' uses serving_size.
--- 3. Calculate meal nutrition from meal_ingredients when a recipe is saved.
+--    g for 100g items, ml for 100ml items; 'portion' uses portion_size.
+-- 3. Calculate meal nutrition from meal_ingredients (using
+--    meal_ingredient_overrides where set) when a meal is saved.
 --    Save the resulting totals into the meal's nutrient columns.
 -- 4. Calculate journal totals from current food_items nutrient values and
 --    entry quantities. Since this v1 has no nutrition snapshots, changing a
