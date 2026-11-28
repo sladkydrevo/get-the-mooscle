@@ -25,6 +25,7 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     Index,
+    JSON,
     Numeric,
     String,
     Text,
@@ -93,7 +94,7 @@ class NutritionBasis(StrEnum):
     PER_100ML = "100ml"
 
 
-class ServingUnit(StrEnum):
+class PortionUnit(StrEnum):
     G = "g"
     ML = "ml"
 
@@ -101,7 +102,7 @@ class ServingUnit(StrEnum):
 class QuantityUnit(StrEnum):
     G = "g"
     ML = "ml"
-    SERVING = "serving"
+    PORTION = "portion"
 
 
 class MealType(StrEnum):
@@ -148,7 +149,7 @@ NUTRIENT_CODES: tuple[str, ...] = (
     "kcal", "kj", "protein_g", "carbohydrates_g", "sugar_g", "fibre_g",
     "fat_g", "saturated_fat_g", "monounsaturated_fat_g", "polyunsaturated_fat_g",
     "trans_fat_g", "omega3_g", "omega6_g", "omega9_g", "cholesterol_mg",
-    "salt_g", "sodium_mg", "alcohol_g",
+    "salt_g", "sodium_mg",
     "vitamin_a_ug", "vitamin_d_ug", "vitamin_e_mg", "vitamin_k_ug", "vitamin_c_mg",
     "vitamin_b1_mg", "vitamin_b2_mg", "vitamin_b3_mg", "vitamin_b5_mg",
     "vitamin_b6_mg", "vitamin_b7_ug", "vitamin_b9_ug", "vitamin_b12_ug",
@@ -232,19 +233,23 @@ class FoodItem(Base):
             name="chk_food_items_owner",
         ),
         CheckConstraint(
-            "serving_size IS NULL OR serving_size > 0",
-            name="chk_food_items_serving",
+            "portion_size IS NULL OR portion_size > 0",
+            name="chk_food_items_portion",
         ),
         CheckConstraint(
-            "(serving_size IS NULL AND serving_unit IS NULL)"
-            " OR (serving_size IS NOT NULL AND"
-            " ((nutrition_basis = '100g' AND serving_unit = 'g')"
-            " OR (nutrition_basis = '100ml' AND serving_unit = 'ml')))",
+            "(portion_size IS NULL AND portion_unit IS NULL)"
+            " OR (portion_size IS NOT NULL AND"
+            " ((nutrition_basis = '100g' AND portion_unit = 'g')"
+            " OR (nutrition_basis = '100ml' AND portion_unit = 'ml')))",
             name="chk_food_items_nutrition_basis",
         ),
         CheckConstraint(
             "item_type = 'meal' OR meal_type IS NULL",
             name="chk_food_items_meal_type",
+        ),
+        CheckConstraint(
+            "recipe_steps IS NULL OR JSON_TYPE(recipe_steps) = 'ARRAY'",
+            name="chk_food_items_recipe_steps",
         ),
         TABLE_ARGS,
     )
@@ -282,13 +287,15 @@ class FoodItem(Base):
         default=NutritionBasis.PER_100G,
         server_default=NutritionBasis.PER_100G.value,
     )
-    serving_size: Mapped[Decimal | None] = mapped_column(Numeric(9, 2))
-    serving_unit: Mapped[ServingUnit | None] = mapped_column(enum_column(ServingUnit))
-    serving_label: Mapped[str | None] = mapped_column(String(60))
+    # One portion, e.g. 45 g for a bar. Per-portion values are calculated from it.
+    portion_size: Mapped[Decimal | None] = mapped_column(Numeric(9, 2))
+    portion_unit: Mapped[PortionUnit | None] = mapped_column(enum_column(PortionUnit))
+    portion_label: Mapped[str | None] = mapped_column(String(60))
 
     # Used for custom meals/recipes.
     meal_type: Mapped[MealType | None] = mapped_column(enum_column(MealType))
-    recipe: Mapped[str | None] = mapped_column(Text)
+    # Ordered list of step texts, e.g. ["Boil water.", "Add pasta."].
+    recipe_steps: Mapped[list[str] | None] = mapped_column(JSON)
     ingredients_text: Mapped[str | None] = mapped_column(Text)
     info: Mapped[str | None] = mapped_column(Text)
     image_url: Mapped[str | None] = mapped_column(String(1000))
@@ -318,7 +325,6 @@ class FoodItem(Base):
     cholesterol_mg: Mapped[Decimal | None] = mapped_column(NUTRIENT)
     salt_g: Mapped[Decimal | None] = mapped_column(NUTRIENT)
     sodium_mg: Mapped[Decimal | None] = mapped_column(NUTRIENT)
-    alcohol_g: Mapped[Decimal | None] = mapped_column(NUTRIENT)
 
     # Vitamins.
     vitamin_a_ug: Mapped[Decimal | None] = mapped_column(NUTRIENT)
@@ -398,6 +404,33 @@ class MealIngredient(Base):
 
     meal: Mapped[FoodItem] = relationship(back_populates="ingredients", foreign_keys=[meal_id])
     food: Mapped[FoodItem] = relationship(foreign_keys=[food_id])
+    overrides: Mapped[list[MealIngredientOverride]] = relationship(
+        back_populates="meal_ingredient", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+# A user's correction of one nutrient of an ingredient, for this meal only.
+# value is per 100 g / 100 ml of the ingredient (its nutrition_basis), so it
+# scales with quantity. No row = use the ingredient's own value.
+# nutrient_code must be one of NUTRIENT_CODES (checked by the app).
+class MealIngredientOverride(Base):
+    __tablename__ = "meal_ingredient_overrides"
+    __table_args__ = (
+        CheckConstraint("value >= 0", name="chk_meal_ingredient_overrides_value"),
+        TABLE_ARGS,
+    )
+
+    meal_ingredient_id: Mapped[int] = mapped_column(
+        ID,
+        ForeignKey(
+            "meal_ingredients.id", name="fk_meal_ingredient_overrides_ingredient", ondelete="CASCADE"
+        ),
+        primary_key=True,
+    )
+    nutrient_code: Mapped[str] = mapped_column(String(40), primary_key=True)
+    value: Mapped[Decimal] = mapped_column(NUTRIENT)
+
+    meal_ingredient: Mapped[MealIngredient] = relationship(back_populates="overrides")
 
 
 # ---------------------------------------------------------------------------
@@ -443,7 +476,7 @@ class FoodAllergen(Base):
 
 
 # ---------------------------------------------------------------------------
-# Favourites
+# Favorites
 # ---------------------------------------------------------------------------
 
 class Favorite(Base):
@@ -666,9 +699,10 @@ class WorkoutSet(Base):
 # 1. Validate that meal_ingredients.meal_id points to item_type='meal' and
 #    food_id points to item_type='food'; also prevent ingredient cycles.
 # 2. Validate that a unit is compatible with nutrition_basis:
-#    g for 100g items, ml for 100ml items; 'serving' uses serving_size.
-# 3. Calculate meal nutrition from meal_ingredients when a recipe is saved
-#    and store the result in the meal's nutrient columns.
+#    g for 100g items, ml for 100ml items; 'portion' uses portion_size.
+# 3. Calculate meal nutrition from meal_ingredients (using
+#    meal_ingredient_overrides where set) when a meal is saved and store the
+#    result in the meal's nutrient columns.
 # 4. Journal totals use current food_items values (no snapshots), so changing
 #    an item's nutrition changes historical journal totals as well.
 # 5. CSV workout import: group rows into sessions and exercises, then insert
