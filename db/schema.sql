@@ -6,15 +6,18 @@
 -- readable copy of the database at the latest migration, kept in sync by hand:
 -- update it whenever a migration is added.
 --
--- In sync with migration: c6d8c01f8a8b (add extra heart nutrient to users)
+-- In sync with migration: 20e3e8f694e0 (admin, journal copies, food pieces)
 --
 -- Design choices:
 --   * food_items stores both ordinary foods and user-created meals.
---   * Nutrient values are per 100 g or 100 ml, according to basis.
+--   * Nutrient values are per 100 g or 100 ml, according to basis (or per portion
+--     for meals without a weight).
 --   * NULL nutrient values mean "unknown"; 0 means "known to be zero".
 --   * Journal entries reference a catalog item and store the consumed quantity.
---   * Journal nutrition is LIVE: editing a food/meal updates old journal totals too.
---     Editing an old journal entry's quantity/item is also supported.
+--   * Journal nutrition is kept: before a food/meal that is in a journal is edited,
+--     its journal entries move to a hidden copy of the old version (copy_of_id),
+--     so old days don't change. Editing an old journal entry's quantity/item is
+--     also supported.
 --   * Workout CSV: one row = one set; weight is kg, distance is metres,
 --     set seconds are per-set duration, session duration is total duration.
 --
@@ -42,6 +45,15 @@ CREATE TABLE users (
                     ON UPDATE CURRENT_TIMESTAMP,
     -- Home page: the optional 8th small heart. NULL = not picked, heart hidden.
     extra_heart_nutrient VARCHAR(40) NULL,
+    -- Settings page: the profile the default nutrient targets are calculated
+    -- from (all optional). Weight, body fat and muscle are in body_logs.
+    age             TINYINT UNSIGNED NULL,
+    sex             ENUM('female', 'male', 'other') NULL,
+    height_cm       DECIMAL(4,1) NULL,
+    activity_level  ENUM('sedentary', 'light', 'moderate', 'active', 'very_active') NULL,
+    bmr_kcal        SMALLINT UNSIGNED NULL,  -- the user's measured BMR; NULL = calculated
+    -- Admins can edit every ingredient in the database.
+    is_admin        BOOLEAN NOT NULL DEFAULT FALSE,
 
     UNIQUE KEY uq_users_email (email),
     UNIQUE KEY uq_users_nickname (nickname),
@@ -62,7 +74,10 @@ CREATE TABLE users (
                 'iron_mg', 'zinc_mg', 'iodine_ug', 'selenium_ug', 'copper_mg',
                 'caffeine_mg'
             )
-        )
+        ),
+    CONSTRAINT chk_users_age CHECK (age IS NULL OR age > 0),
+    CONSTRAINT chk_users_height CHECK (height_cm IS NULL OR height_cm > 0),
+    CONSTRAINT chk_users_bmr CHECK (bmr_kcal IS NULL OR bmr_kcal > 0)
 ) ENGINE=InnoDB;
 
 -- ---------------------------------------------------------------------------
@@ -86,15 +101,17 @@ CREATE TABLE food_items (
     -- Copy of barcode for OFF rows only, so the unique key below applies just to OFF.
     off_barcode     VARCHAR(32) AS (IF(source = 'open_food_facts', barcode, NULL)) STORED,
 
-    -- Nutrition is expressed per 100 g or 100 ml.
-    nutrition_basis ENUM('100g', '100ml') NOT NULL DEFAULT '100g',
-    -- One portion, e.g. 45 g for a bar. Per-portion values are calculated from it.
+    -- Nutrition is expressed per 100 g or 100 ml, or per 1 portion for meals without a weight.
+    nutrition_basis ENUM('100g', '100ml', 'portion') NOT NULL DEFAULT '100g',
+    -- A meal's portion, e.g. 350 g. Per-portion values are calculated from it.
+    -- (Foods have piece sizes instead: food_pieces.)
     portion_size    DECIMAL(9,2) NULL,
     portion_unit    ENUM('g', 'ml') NULL,
     portion_label   VARCHAR(60) NULL,
 
-    -- Used for custom meals/recipes.
+    -- Meals and ingredients can have a type; without one, they count as 'other'.
     meal_type       ENUM('breakfast', 'main', 'snack', 'side', 'drink', 'other') NULL,
+    -- Used for custom meals/recipes.
     -- Ordered list of step texts, e.g. ["Boil water.", "Add pasta."].
     recipe_steps    JSON NULL,
     ingredients_text TEXT NULL,
@@ -105,7 +122,7 @@ CREATE TABLE food_items (
     vegetarian_status ENUM('vegan', 'vegetarian', 'non_vegetarian', 'unknown')
                       NOT NULL DEFAULT 'unknown',
 
-    -- Energy and macros (per 100 g/ml).
+    -- Energy and macros (per 100 g/ml, or per portion; see nutrition_basis).
     kcal                DECIMAL(9,2) NULL,
     kj                  DECIMAL(9,2) NULL,
     protein_g           DECIMAL(9,3) NULL,
@@ -156,6 +173,10 @@ CREATE TABLE food_items (
     updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
                     ON UPDATE CURRENT_TIMESTAMP,
     deleted_at      DATETIME NULL,
+    -- Set on a hidden copy of an item as it was before an edit (deleted_at is set
+    -- too): the old journal entries point to the copy, and through this to the
+    -- item they came from.
+    copy_of_id      BIGINT UNSIGNED NULL,
 
     -- An OFF product is imported only once. User foods may share barcodes
     -- (each user can make their own version of a product).
@@ -171,6 +192,8 @@ CREATE TABLE food_items (
     -- procedure (see implementation note 7).
     CONSTRAINT fk_food_items_owner
         FOREIGN KEY (owner_user_id) REFERENCES users(id),
+    CONSTRAINT fk_food_items_copy_of
+        FOREIGN KEY (copy_of_id) REFERENCES food_items(id),
 
     CONSTRAINT chk_food_items_owner
         CHECK (
@@ -189,10 +212,25 @@ CREATE TABLE food_items (
              ((nutrition_basis = '100g' AND portion_unit = 'g')
               OR (nutrition_basis = '100ml' AND portion_unit = 'ml')))
         ),
-    CONSTRAINT chk_food_items_meal_type
-        CHECK (item_type = 'meal' OR meal_type IS NULL),
     CONSTRAINT chk_food_items_recipe_steps
         CHECK (recipe_steps IS NULL OR JSON_TYPE(recipe_steps) = 'ARRAY')
+) ENGINE=InnoDB;
+
+-- A food's piece size, e.g. "big piece" 60 g or "slice" 25 g; size is in the
+-- food's unit (g for 100g foods, ml for 100ml foods). Journal entries and meal
+-- ingredients can be measured in them.
+CREATE TABLE food_pieces (
+    id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    food_item_id    BIGINT UNSIGNED NOT NULL,
+    name            VARCHAR(40) NOT NULL,
+    size            DECIMAL(9,2) NOT NULL,
+    position        SMALLINT UNSIGNED NOT NULL DEFAULT 1,
+
+    KEY ix_food_pieces_food_item (food_item_id, position),
+
+    CONSTRAINT fk_food_pieces_food_item
+        FOREIGN KEY (food_item_id) REFERENCES food_items(id) ON DELETE CASCADE,
+    CONSTRAINT chk_food_pieces_size CHECK (size > 0)
 ) ENGINE=InnoDB;
 
 -- ---------------------------------------------------------------------------
@@ -208,8 +246,9 @@ CREATE TABLE meal_ingredients (
     food_id         BIGINT UNSIGNED NOT NULL,
     position        SMALLINT UNSIGNED NOT NULL DEFAULT 1,
     quantity        DECIMAL(10,3) NOT NULL,
-    unit            ENUM('g', 'ml', 'portion') NOT NULL DEFAULT 'g',
+    unit            ENUM('g', 'ml', 'portion', 'piece') NOT NULL DEFAULT 'g',
     note            VARCHAR(255) NULL,
+    food_piece_id   BIGINT UNSIGNED NULL,  -- set exactly when unit = 'piece'
 
     KEY ix_meal_ingredients_food (food_id),
     KEY ix_meal_ingredients_meal (meal_id, position),
@@ -218,8 +257,12 @@ CREATE TABLE meal_ingredients (
         FOREIGN KEY (meal_id) REFERENCES food_items(id) ON DELETE CASCADE,
     CONSTRAINT fk_meal_ingredients_food
         FOREIGN KEY (food_id) REFERENCES food_items(id),
+    CONSTRAINT fk_meal_ingredients_food_piece
+        FOREIGN KEY (food_piece_id) REFERENCES food_pieces(id),
     CONSTRAINT chk_meal_ingredients_quantity CHECK (quantity > 0),
-    CONSTRAINT chk_meal_ingredients_not_self CHECK (meal_id <> food_id)
+    CONSTRAINT chk_meal_ingredients_not_self CHECK (meal_id <> food_id),
+    CONSTRAINT chk_meal_ingredients_piece
+        CHECK ((unit = 'piece') = (food_piece_id IS NOT NULL))
 ) ENGINE=InnoDB;
 
 -- A user's correction of one nutrient of an ingredient, for this meal only.
@@ -304,10 +347,11 @@ CREATE TABLE daily_entries (
     food_item_id    BIGINT UNSIGNED NOT NULL,
     position        SMALLINT UNSIGNED NOT NULL DEFAULT 1,
     quantity        DECIMAL(10,3) NOT NULL,
-    unit            ENUM('g', 'ml', 'portion') NOT NULL DEFAULT 'g',
+    unit            ENUM('g', 'ml', 'portion', 'piece') NOT NULL DEFAULT 'g',
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
                     ON UPDATE CURRENT_TIMESTAMP,
+    food_piece_id   BIGINT UNSIGNED NULL,  -- set exactly when unit = 'piece'
 
     KEY ix_daily_entries_food_item (food_item_id),
     KEY ix_daily_entries_journal_meal (journal_meal_id),
@@ -317,7 +361,11 @@ CREATE TABLE daily_entries (
         ON DELETE CASCADE,
     CONSTRAINT fk_daily_entries_food_item
         FOREIGN KEY (food_item_id) REFERENCES food_items(id),
-    CONSTRAINT chk_daily_entries_quantity CHECK (quantity > 0)
+    CONSTRAINT fk_daily_entries_food_piece
+        FOREIGN KEY (food_piece_id) REFERENCES food_pieces(id),
+    CONSTRAINT chk_daily_entries_quantity CHECK (quantity > 0),
+    CONSTRAINT chk_daily_entries_piece
+        CHECK ((unit = 'piece') = (food_piece_id IS NOT NULL))
 ) ENGINE=InnoDB;
 
 -- ---------------------------------------------------------------------------
@@ -331,6 +379,9 @@ CREATE TABLE user_nutrient_targets (
     nutrient_code   VARCHAR(40) NOT NULL,
     target_value    DECIMAL(12,3) NOT NULL,
     target_type     ENUM('minimum', 'maximum', 'exact') NOT NULL DEFAULT 'minimum',
+    -- Calculated by Settings from the profile (recalculated on every save);
+    -- FALSE = typed by the user.
+    is_calculated   BOOLEAN NOT NULL DEFAULT FALSE,
 
     PRIMARY KEY (user_id, nutrient_code),
     CONSTRAINT fk_user_nutrient_targets_user
@@ -349,13 +400,16 @@ CREATE TABLE body_logs (
     body_fat_pct    DECIMAL(5,2) NULL,
     note            VARCHAR(500) NULL,
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    muscle_pct      DECIMAL(5,2) NULL,
 
     KEY ix_body_logs_user_date (user_id, log_date),
     CONSTRAINT fk_body_logs_user
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
     CONSTRAINT chk_body_logs_weight CHECK (weight_kg IS NULL OR weight_kg > 0),
     CONSTRAINT chk_body_logs_body_fat
-        CHECK (body_fat_pct IS NULL OR body_fat_pct BETWEEN 0 AND 100)
+        CHECK (body_fat_pct IS NULL OR body_fat_pct BETWEEN 0 AND 100),
+    CONSTRAINT chk_body_logs_muscle
+        CHECK (muscle_pct IS NULL OR muscle_pct BETWEEN 0 AND 100)
 ) ENGINE=InnoDB;
 
 -- ---------------------------------------------------------------------------
@@ -435,14 +489,17 @@ ON DUPLICATE KEY UPDATE name = VALUES(name);
 -- Notes for implementation:
 -- 1. Validate that meal_ingredients.meal_id points to item_type='meal' and
 --    food_id points to item_type='food'; also prevent ingredients cycles.
--- 2. Validate that daily_entries.unit is compatible with nutrition_basis:
---    g for 100g items, ml for 100ml items; 'portion' uses portion_size.
+-- 2. Validate that a unit is compatible with nutrition_basis:
+--    g for 100g items, ml for 100ml items; 'portion' uses portion_size (meals),
+--    'piece' one of the item's food_pieces; items with nutrition_basis
+--    'portion' only in 'portion'.
 -- 3. Calculate meal nutrition from meal_ingredients (using
 --    meal_ingredient_overrides where set) when a meal is saved.
 --    Save the resulting totals into the meal's nutrient columns.
--- 4. Calculate journal totals from current food_items nutrient values and
---    entry quantities. Since this v1 has no nutrition snapshots, changing a
---    catalogue item's nutrition changes historical journal totals as well.
+-- 4. Journal totals use the food_items row an entry points to. Before an item
+--    that is in a journal is edited, those entries move to a hidden copy of the
+--    item as it was (deleted_at and copy_of_id set; its pieces, ingredients and
+--    allergens copied too), so old journal days don't change.
 -- 5. For CSV import, group rows into sessions and exercises, then insert each
 --    row as a set. Preserve exercise order from the CSV row order if the CSV
 --    does not contain an explicit exercise_order column.

@@ -7,7 +7,8 @@ Change a table here, then create a migration:
 Conventions (see also the implementation notes at the bottom of this file):
   * Nutrient values are per 100 g or 100 ml, according to nutrition_basis.
   * NULL nutrient values mean "unknown"; 0 means "known to be zero".
-  * Journal nutrition is LIVE: editing a food/meal changes old journal totals too.
+  * Journal nutrition is kept: before a food/meal that is in a journal is edited, its journal
+    entries move to a hidden copy of the old version (copy_of_id), so old days don't change.
 """
 
 from __future__ import annotations
@@ -92,6 +93,7 @@ class Visibility(StrEnum):
 class NutritionBasis(StrEnum):
     PER_100G = "100g"
     PER_100ML = "100ml"
+    PER_PORTION = "portion"  # meals known only per portion, without a weight
 
 
 class PortionUnit(StrEnum):
@@ -102,7 +104,8 @@ class PortionUnit(StrEnum):
 class QuantityUnit(StrEnum):
     G = "g"
     ML = "ml"
-    PORTION = "portion"
+    PORTION = "portion"  # a meal's portion (food_items.portion_size)
+    PIECE = "piece"  # one of a food's piece sizes (food_pieces)
 
 
 class MealType(StrEnum):
@@ -135,6 +138,20 @@ class TargetType(StrEnum):
 class WorkoutSource(StrEnum):
     CSV_IMPORT = "csv_import"
     MANUAL = "manual"
+
+
+class Sex(StrEnum):
+    FEMALE = "female"
+    MALE = "male"
+    OTHER = "other"  # the BMR formula uses the average of the female and male ones
+
+
+class ActivityLevel(StrEnum):
+    SEDENTARY = "sedentary"
+    LIGHT = "light"
+    MODERATE = "moderate"
+    ACTIVE = "active"
+    VERY_ACTIVE = "very_active"
 
 
 # ---------------------------------------------------------------------------
@@ -176,6 +193,9 @@ class User(Base):
             f"extra_heart_nutrient IS NULL OR extra_heart_nutrient IN ({sql_in_list(NUTRIENT_CODES)})",
             name="chk_users_extra_heart_nutrient",
         ),
+        CheckConstraint("age IS NULL OR age > 0", name="chk_users_age"),
+        CheckConstraint("height_cm IS NULL OR height_cm > 0", name="chk_users_height"),
+        CheckConstraint("bmr_kcal IS NULL OR bmr_kcal > 0", name="chk_users_bmr"),
         TABLE_ARGS,
     )
 
@@ -188,8 +208,17 @@ class User(Base):
     # fats, carbs, fibre, saturated fat, sugar, salt). A NUTRIENT_CODES value;
     # NULL = the user hasn't picked one, so the 8th heart isn't shown.
     extra_heart_nutrient: Mapped[str | None] = mapped_column(String(40))
+    # Settings page: the profile the default nutrient targets are calculated from (all optional).
+    # Weight, body fat and muscle are in body_logs.
+    age: Mapped[int | None] = mapped_column(TINYINT(unsigned=True))
+    sex: Mapped[Sex | None] = mapped_column(enum_column(Sex))
+    height_cm: Mapped[Decimal | None] = mapped_column(Numeric(4, 1))
+    activity_level: Mapped[ActivityLevel | None] = mapped_column(enum_column(ActivityLevel))
+    bmr_kcal: Mapped[int | None] = mapped_column(SMALL_UINT)  # the user's measured BMR; NULL = calculated
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=CREATED_AT)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=UPDATED_AT)
+    # An admin can edit every ingredient (other users only their own). Set in the database.
+    is_admin: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     food_items: Mapped[list[FoodItem]] = relationship(back_populates="owner")
     favorites: Mapped[list[Favorite]] = relationship(
@@ -244,10 +273,6 @@ class FoodItem(Base):
             name="chk_food_items_nutrition_basis",
         ),
         CheckConstraint(
-            "item_type = 'meal' OR meal_type IS NULL",
-            name="chk_food_items_meal_type",
-        ),
-        CheckConstraint(
             "recipe_steps IS NULL OR JSON_TYPE(recipe_steps) = 'ARRAY'",
             name="chk_food_items_recipe_steps",
         ),
@@ -281,19 +306,21 @@ class FoodItem(Base):
         String(32), Computed("IF(source = 'open_food_facts', barcode, NULL)", persisted=True)
     )
 
-    # Nutrition is expressed per 100 g or 100 ml.
+    # Nutrition is expressed per 100 g or 100 ml, or per 1 portion for meals without a weight.
     nutrition_basis: Mapped[NutritionBasis] = mapped_column(
         enum_column(NutritionBasis),
         default=NutritionBasis.PER_100G,
         server_default=NutritionBasis.PER_100G.value,
     )
-    # One portion, e.g. 45 g for a bar. Per-portion values are calculated from it.
+    # A meal's portion, e.g. 350 g. Per-portion values are calculated from it.
+    # (Foods have piece sizes instead: food_pieces.)
     portion_size: Mapped[Decimal | None] = mapped_column(Numeric(9, 2))
     portion_unit: Mapped[PortionUnit | None] = mapped_column(enum_column(PortionUnit))
     portion_label: Mapped[str | None] = mapped_column(String(60))
 
-    # Used for custom meals/recipes.
+    # Meals and ingredients can have a type; without one, they count as 'other'.
     meal_type: Mapped[MealType | None] = mapped_column(enum_column(MealType))
+    # Used for custom meals/recipes.
     # Ordered list of step texts, e.g. ["Boil water.", "Add pasta."].
     recipe_steps: Mapped[list[str] | None] = mapped_column(JSON)
     ingredients_text: Mapped[str | None] = mapped_column(Text)
@@ -307,7 +334,7 @@ class FoodItem(Base):
         server_default=VegetarianStatus.UNKNOWN.value,
     )
 
-    # Energy and macros (per 100 g/ml).
+    # Energy and macros (per 100 g/ml, or per portion; see nutrition_basis).
     kcal: Mapped[Decimal | None] = mapped_column(ENERGY)
     kj: Mapped[Decimal | None] = mapped_column(ENERGY)
     protein_g: Mapped[Decimal | None] = mapped_column(NUTRIENT)
@@ -357,6 +384,9 @@ class FoodItem(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=CREATED_AT)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=UPDATED_AT)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # Set on a hidden copy of an item as it was before an edit (deleted_at is set too): the old
+    # journal entries point to the copy, and through this to the item they came from.
+    copy_of_id: Mapped[int | None] = mapped_column(ID, ForeignKey("food_items.id", name="fk_food_items_copy_of"))
 
     owner: Mapped[User | None] = relationship(back_populates="food_items")
     ingredients: Mapped[list[MealIngredient]] = relationship(
@@ -369,6 +399,33 @@ class FoodItem(Base):
     allergens: Mapped[list[FoodAllergen]] = relationship(
         back_populates="food", cascade="all, delete-orphan", passive_deletes=True
     )
+    pieces: Mapped[list[FoodPiece]] = relationship(
+        back_populates="food_item",
+        order_by="FoodPiece.position",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+# A food's piece size, e.g. "big piece" 60 g or "slice" 25 g; size is in the food's unit
+# (g for 100g foods, ml for 100ml foods). Journal entries and meal ingredients can be measured in them.
+class FoodPiece(Base):
+    __tablename__ = "food_pieces"
+    __table_args__ = (
+        Index("ix_food_pieces_food_item", "food_item_id", "position"),
+        CheckConstraint("size > 0", name="chk_food_pieces_size"),
+        TABLE_ARGS,
+    )
+
+    id: Mapped[int] = mapped_column(ID, primary_key=True, autoincrement=True)
+    food_item_id: Mapped[int] = mapped_column(
+        ID, ForeignKey("food_items.id", name="fk_food_pieces_food_item", ondelete="CASCADE")
+    )
+    name: Mapped[str] = mapped_column(String(40))
+    size: Mapped[Decimal] = mapped_column(Numeric(9, 2))
+    position: Mapped[int] = mapped_column(SMALL_UINT, default=1, server_default=text("1"))
+
+    food_item: Mapped[FoodItem] = relationship(back_populates="pieces")
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +442,7 @@ class MealIngredient(Base):
         Index("ix_meal_ingredients_food", "food_id"),
         CheckConstraint("quantity > 0", name="chk_meal_ingredients_quantity"),
         CheckConstraint("meal_id <> food_id", name="chk_meal_ingredients_not_self"),
+        CheckConstraint("(unit = 'piece') = (food_piece_id IS NOT NULL)", name="chk_meal_ingredients_piece"),
         TABLE_ARGS,
     )
 
@@ -401,9 +459,14 @@ class MealIngredient(Base):
         enum_column(QuantityUnit), default=QuantityUnit.G, server_default=QuantityUnit.G.value
     )
     note: Mapped[str | None] = mapped_column(String(255))
+    # Which piece size, when unit is 'piece' (one of food_id's pieces).
+    food_piece_id: Mapped[int | None] = mapped_column(
+        ID, ForeignKey("food_pieces.id", name="fk_meal_ingredients_food_piece")
+    )
 
     meal: Mapped[FoodItem] = relationship(back_populates="ingredients", foreign_keys=[meal_id])
     food: Mapped[FoodItem] = relationship(foreign_keys=[food_id])
+    food_piece: Mapped[FoodPiece | None] = relationship()
     overrides: Mapped[list[MealIngredientOverride]] = relationship(
         back_populates="meal_ingredient", cascade="all, delete-orphan", passive_deletes=True
     )
@@ -534,6 +597,7 @@ class DailyEntry(Base):
         Index("ix_daily_entries_journal_meal", "journal_meal_id"),
         Index("ix_daily_entries_food_item", "food_item_id"),
         CheckConstraint("quantity > 0", name="chk_daily_entries_quantity"),
+        CheckConstraint("(unit = 'piece') = (food_piece_id IS NOT NULL)", name="chk_daily_entries_piece"),
         TABLE_ARGS,
     )
 
@@ -552,9 +616,14 @@ class DailyEntry(Base):
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=CREATED_AT)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=UPDATED_AT)
+    # Which piece size, when unit is 'piece' (one of food_item_id's pieces).
+    food_piece_id: Mapped[int | None] = mapped_column(
+        ID, ForeignKey("food_pieces.id", name="fk_daily_entries_food_piece")
+    )
 
     journal_meal: Mapped[JournalMeal] = relationship(back_populates="entries")
     food_item: Mapped[FoodItem] = relationship()
+    food_piece: Mapped[FoodPiece | None] = relationship()
 
 
 # ---------------------------------------------------------------------------
@@ -575,6 +644,9 @@ class UserNutrientTarget(Base):
     target_type: Mapped[TargetType] = mapped_column(
         enum_column(TargetType), default=TargetType.MINIMUM, server_default=TargetType.MINIMUM.value
     )
+    # Calculated by the Settings page from the profile (recalculated on every save);
+    # false = typed by the user.
+    is_calculated: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
     user: Mapped[User] = relationship(back_populates="nutrient_targets")
 
@@ -592,6 +664,10 @@ class BodyLog(Base):
             "body_fat_pct IS NULL OR body_fat_pct BETWEEN 0 AND 100",
             name="chk_body_logs_body_fat",
         ),
+        CheckConstraint(
+            "muscle_pct IS NULL OR muscle_pct BETWEEN 0 AND 100",
+            name="chk_body_logs_muscle",
+        ),
         TABLE_ARGS,
     )
 
@@ -604,6 +680,7 @@ class BodyLog(Base):
     body_fat_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
     note: Mapped[str | None] = mapped_column(String(500))
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=CREATED_AT)
+    muscle_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
 
     user: Mapped[User] = relationship(back_populates="body_logs")
 
@@ -699,12 +776,15 @@ class WorkoutSet(Base):
 # 1. Validate that meal_ingredients.meal_id points to item_type='meal' and
 #    food_id points to item_type='food'; also prevent ingredient cycles.
 # 2. Validate that a unit is compatible with nutrition_basis:
-#    g for 100g items, ml for 100ml items; 'portion' uses portion_size.
+#    g for 100g items, ml for 100ml items; 'portion' uses portion_size (meals),
+#    'piece' one of the item's food_pieces.
 # 3. Calculate meal nutrition from meal_ingredients (using
 #    meal_ingredient_overrides where set) when a meal is saved and store the
 #    result in the meal's nutrient columns.
-# 4. Journal totals use current food_items values (no snapshots), so changing
-#    an item's nutrition changes historical journal totals as well.
+# 4. Journal totals use the food_items row an entry points to. Before an item that
+#    is in a journal is edited, those entries move to a hidden copy of the item as
+#    it was (deleted_at and copy_of_id set; its pieces, ingredients and allergens
+#    copied too), so old journal days don't change.
 # 5. CSV workout import: group rows into sessions and exercises, then insert
 #    each row as a set, preserving CSV row order.
 # 6. Hash passwords (werkzeug.security.generate_password_hash).

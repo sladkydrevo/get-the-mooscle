@@ -20,9 +20,9 @@ class LogFormatter(_logging.Formatter):
         return f"{color}{log_message}{self.RESET}"
 
 
-def get_logger(debug: bool = False) -> _logging.Logger:
+def get_logger(level: str = "INFO") -> _logging.Logger:
     logger = _logging.getLogger()
-    level = _logging.DEBUG if debug else _logging.INFO
+    level = level.upper()
     logger.setLevel(level)
 
     if not logger.handlers:
@@ -40,4 +40,4 @@ def get_logger(debug: bool = False) -> _logging.Logger:
     logger.propagate = False
     return logger
 
-logger = get_logger(debug=settings.DEBUG)
+logger = get_logger(settings.LOG_LEVEL)

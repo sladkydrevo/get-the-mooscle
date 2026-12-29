@@ -1,0 +1,86 @@
+{% extends "layout.html" %}
+
+{% block body %}
+
+<h2 class="pageTitle">{{ t("COMPOSE MEAL") }}</h2>
+
+<main id="composer">
+
+    <!-- Left side: search (top) and the meal's values (bottom) -->
+    <div id="composerLeft">
+        {% with meals_allowed = false %}{% include "foods_panel.html" %}{% endwith %}
+
+        <section id="mealValues" class="window">
+            <div id="hearts"></div>
+            <div id="valuesBar">
+                <span id="mealWeight"></span>
+                <button id="valuesToggle" class="iconButton" title="{{ t('Show one portion or the whole meal') }}">{{ t("1 portion") }}</button>
+            </div>
+            <div id="micros"></div>
+        </section>
+    </div>
+
+    <!-- Right side: the meal -->
+    <section id="mealForm" class="window">
+        <div id="nameBar">
+            <input type="text" id="mealName" placeholder="{{ t('Meal name...') }}" maxlength="255" autocomplete="off">
+            <button id="publicButton" class="iconButton" title="{{ t('Public: all users can find it') }}">P</button>
+            <button id="favoriteButton" class="iconButton favorite" title="{{ t('Favorite') }}">♥</button>
+            <button id="saveButton" class="iconButton" title="{{ t('Save') }}">
+                <svg viewBox="0 0 24 24"><path d="M11 3h2v10l3.6-3.6 1.4 1.4-6 6-6-6 1.4-1.4L11 13zM4 18h16v2H4z"/></svg>
+            </button>
+            <button id="deleteButton" class="iconButton" title="{{ t('Delete meal') }}" hidden>
+                <svg viewBox="0 0 24 24"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6zM19 4h-3.5l-1-1h-5l-1 1H5v2h14z"/></svg>
+            </button>
+        </div>
+
+        <div id="specs">
+            <label>{{ t("Portions:") }} <input type="text" id="portions" class="amountInput" inputmode="decimal" value="1"></label>
+            <label>{{ t("Type:") }}
+                <select id="mealType" class="unitSelect">
+                    <option value="">–</option>
+                    {% for meal_type in config.meal_types %}
+                    <option value="{{ meal_type }}">{{ t(meal_type|capitalize) }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <label>{{ t("Brand:") }} <input type="text" id="brand" list="brandList" maxlength="255" autocomplete="off"></label>
+            <datalist id="brandList"></datalist>
+            <label>{{ t("Diet:") }}
+                <select id="diet" class="unitSelect">
+                    <option value="unknown">–</option>
+                    <option value="vegetarian">{{ t("Vegetarian") }}</option>
+                    <option value="vegan">{{ t("Vegan") }}</option>
+                    <option value="non_vegetarian">{{ t("Non-vegetarian") }}</option>
+                </select>
+            </label>
+            <p>{{ t("Allergens:") }} <span id="allergens">–</span></p>
+        </div>
+
+        <table id="ingredients">
+            <thead>
+                <tr><th>{{ t("Ingredient") }}</th><th>{{ t("Qty") }}</th><th>{{ t("Metrics") }}</th><th></th></tr>
+            </thead>
+            <tbody id="ingredientRows"></tbody>
+        </table>
+        <p id="noIngredients" class="emptyIngredients"></p>
+
+        <hr class="divider">
+
+        <h4 class="formTitle">{{ t("RECIPE STEPS") }}</h4>
+        <ol id="steps"></ol>
+        <button id="addStep" class="smallButton">{{ t("Add step") }}</button>
+
+        <h4 class="formTitle">{{ t("INFO") }}</h4>
+        <textarea id="info" rows="4"></textarea>
+    </section>
+
+</main>
+
+<div id="overrideWindow" class="popup" hidden></div>
+<div id="message" hidden></div>
+
+<script id="pageConfig" type="application/json">{{ config|tojson }}</script>
+<script type="module" src="{{ url_for('static', filename='composer.js') }}"></script>
+
+{% endblock %}

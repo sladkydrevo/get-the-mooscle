@@ -1,0 +1,44 @@
+{# Search, Tiles and Food info window (static/search.js). Without meals_allowed only foods can be found. #}
+<section id="foods" class="window">
+    <div id="searchBar">
+        <input type="text" id="search" placeholder="{{ t('Search...') }}" autocomplete="off">
+        <button id="filterButton" class="iconButton" title="{{ t('Filter') }}">
+            <svg viewBox="0 0 24 24"><path d="M3 4h18l-7 8v7l-4 2v-9z"/></svg>
+        </button>
+        <button id="sortButton" class="iconButton" title="{{ t('Sort') }}">
+            <svg viewBox="0 0 24 24"><path d="M4 7l4 6 4-6zM12 17l4-6 4 6z"/></svg>
+        </button>
+        <button id="favoritesButton" class="iconButton" title="{{ t('Favorites') }}">♥</button>
+    </div>
+
+    <div id="filterMenu" class="dropdown" hidden>
+        <p class="dropdownTitle">{{ t("Show") }}</p>
+        {% if meals_allowed %}
+        <label><input type="checkbox" name="category" value="my_meals"> {{ t("My meals") }}</label>
+        <label><input type="checkbox" name="category" value="public_meals"> {{ t("Public meals") }}</label>
+        {% endif %}
+        <label><input type="checkbox" name="category" value="ingredients"> {{ t("Ingredients") }}</label>
+        <label><input type="checkbox" name="category" value="my_ingredients"> {{ t("My ingredients") }}</label>
+        <label><input type="checkbox" name="category" value="public_ingredients"> {{ t("Public ingredients") }}</label>
+        <p class="dropdownTitle">{{ t("Type") }}</p>
+        {% for meal_type in config.meal_types %}
+        <label><input type="checkbox" name="type" value="{{ meal_type }}"> {{ t(meal_type|capitalize) }}</label>
+        {% endfor %}
+    </div>
+
+    <div id="sortMenu" class="dropdown" hidden>
+        <p class="dropdownTitle">{{ t("Sort by") }}</p>
+        <select id="sortNutrient">
+            <option value="">{{ t("Default order") }}</option>
+            {% for nutrient in config.nutrients if nutrient.code != "kj" %}
+            <option value="{{ nutrient.code }}">{{ nutrient.label }}</option>
+            {% endfor %}
+        </select>
+        <label><input type="radio" name="sortDirection" value="desc" checked> {{ t("Most first") }}</label>
+        <label><input type="radio" name="sortDirection" value="asc"> {{ t("Least first") }}</label>
+    </div>
+
+    <div id="results"></div>
+    <div id="infoWindow" class="popup" hidden></div>
+    <div id="selectWindow" class="popup" hidden></div> {# Home's SELECT window: amount and meals #}
+</section>

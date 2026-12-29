@@ -1,0 +1,296 @@
+"""Compose meal page (docs/pages/COMPOSER.md): build a custom meal from ingredients.
+
+The page is rendered with the meal in its config (when one is edited); the browser
+(static/composer.js) shows the values live and saves the whole meal with POST /api/meals.
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal, InvalidOperation
+
+from flask import Blueprint, flash, jsonify, redirect, render_template, request
+from sqlalchemy import func, null, select
+from sqlalchemy.orm import Session
+
+from db.create_connection import engine
+from db.models import (
+    NUTRIENT_CODES,
+    AllergenPresence,
+    Favorite,
+    FoodAllergen,
+    FoodItem,
+    FoodPiece,
+    FoodSource,
+    ItemType,
+    MealIngredient,
+    MealIngredientOverride,
+    MealType,
+    NutritionBasis,
+    PortionUnit,
+    QuantityUnit,
+    VegetarianStatus,
+    Visibility,
+)
+from db.nutrients import round_to_column
+from app.home import (
+    NUTRIENT_LABELS,
+    ApiError,
+    amount_in_grams,
+    as_id,
+    current_user_id,
+    food_details,
+    json_body,
+    keep_journal_values,
+    num,
+    nutrients_for,
+    page_config,
+    parse_amount,
+    usable_item,
+    user_targets,
+    visible,
+)
+from app.translations import t
+
+bp = Blueprint("composer", __name__)
+
+NAME_MAX = 255
+BRAND_MAX = 255
+
+
+def own_custom_meal(db: Session, meal_id: int | None, user_id: int) -> FoodItem | None:
+    """Only the user's own meals can be edited."""
+    meal = db.get(FoodItem, meal_id) if meal_id is not None else None
+    if meal is None or meal.item_type != ItemType.MEAL or meal.owner_user_id != user_id or meal.deleted_at:
+        return None
+    return meal
+
+
+def meal_data(db: Session, meal: FoodItem, user_id: int) -> dict:
+    """The meal as the page edits it. Portions aren't stored: one portion is the total weight
+    of the ingredients / Portions, so they're calculated back from the portion size."""
+    weight = sum((amount_in_grams(i.food, i.quantity, i.unit, i.food_piece) or 0) for i in meal.ingredients)
+    portions = weight / meal.portion_size if meal.ingredients and meal.portion_size else 1
+    return {
+        "id": meal.id,
+        "name": meal.name,
+        "portions": round(float(portions), 2),
+        "meal_type": meal.meal_type.value if meal.meal_type else None,
+        "brand": meal.brand,
+        "vegetarian_status": meal.vegetarian_status.value,
+        "is_public": meal.visibility == Visibility.PUBLIC,
+        "is_favorite": db.get(Favorite, (user_id, meal.id)) is not None,
+        "recipe_steps": meal.recipe_steps or [],
+        "info": meal.info,
+        "ingredients": [
+            {
+                "food": food_details(i.food, False, user_id),
+                "quantity": num(i.quantity),
+                "unit": i.unit.value,
+                "food_piece_id": i.food_piece_id,
+                "overrides": {o.nutrient_code: num(o.value) for o in i.overrides},
+            }
+            for i in meal.ingredients
+        ],
+        # One portion's stored values and the allergens: shown while the meal has no ingredients
+        # (saving keeps them).
+        "portion_values": nutrients_for(meal, Decimal(1), QuantityUnit.PORTION),
+        "allergens": [{"name": t(a.allergen.name), "presence": a.presence.value} for a in meal.allergens],
+    }
+
+
+@bp.get("/compose-meal")
+def composer_page():
+    """?meal=<id> opens the user's own meal for editing; without it, a new meal."""
+    user_id = current_user_id()
+    with Session(engine) as db:
+        meal = None
+        if "meal" in request.args:
+            meal = own_custom_meal(db, request.args.get("meal", type=int), user_id)
+            if meal is None:
+                flash(t("Meal not found"))
+                return redirect("/home")
+        config = page_config() | {
+            "extra_heart": user_targets(db, user_id)["extra_heart"],  # no targets: the hearts show only values
+            "meal": meal and meal_data(db, meal, user_id),
+        }
+    return render_template("composer.html", config=config)
+
+
+@bp.get("/api/brands")
+def brands():
+    """?q= -> up to 20 brands containing the text, for the Brand field's suggestions."""
+    text = request.args.get("q", "").strip()
+    if not text:
+        return jsonify(brands=[])
+    user_id = current_user_id()
+    with Session(engine) as db:
+        found = db.scalars(
+            select(FoodItem.brand)
+            .where(visible(user_id), FoodItem.brand.contains(text, autoescape=True))
+            .distinct()
+            .order_by(FoodItem.brand)
+            .limit(20)
+        ).all()
+    return jsonify(brands=found)
+
+
+# ---------------------------------------------------------------------------
+# Saving
+# ---------------------------------------------------------------------------
+
+def clean_text(value, max_length: int, label: str) -> str | None:
+    text = str(value or "").strip()
+    if len(text) > max_length:
+        raise ApiError(t("{label} can have at most {n} characters", label=t(label), n=max_length))
+    return text or None
+
+
+def parse_number(value, label: str) -> Decimal:
+    try:
+        number = Decimal(str(value).strip().replace(",", "."))
+    except InvalidOperation:
+        raise ApiError(t("{label} must be a number", label=t(label))) from None
+    if not number.is_finite():
+        raise ApiError(t("{label} must be a number", label=t(label)))
+    return number
+
+
+def parse_overrides(given) -> dict[str, Decimal]:
+    """{code: value} per 100 g / 100 ml of the ingredient; 0 or more."""
+    if not isinstance(given, dict) or not set(given) <= set(NUTRIENT_CODES):
+        raise ApiError(t("Invalid request"))
+    overrides = {}
+    for code, value in given.items():
+        number = parse_number(value, NUTRIENT_LABELS[code]).quantize(Decimal("0.001"))
+        if not 0 <= number < 10**6:  # meal_ingredient_overrides.value is DECIMAL(9,3)
+            raise ApiError(t("{label} must be from 0 to 999999.999", label=t(NUTRIENT_LABELS[code])))
+        overrides[code] = number
+    return overrides
+
+
+# An ingredient as saved: (food, quantity, unit, piece, overrides)
+Ingredient = tuple[FoodItem, Decimal, QuantityUnit, FoodPiece | None, dict]
+
+
+def meal_values(ingredients: list[Ingredient], weight: Decimal) -> dict:
+    """The meal's values per 100 g (ml counted as g), from its ingredients and their overrides.
+    Unknown values are left out of the sum; a value no ingredient knows stays unknown."""
+    values = {}
+    for code in NUTRIENT_CODES:
+        known = [
+            (overrides.get(code, getattr(item, code)), amount_in_grams(item, quantity, unit, piece))
+            for item, quantity, unit, piece, overrides in ingredients
+        ]
+        known = [value * grams / 100 for value, grams in known if value is not None]
+        values[code] = round_to_column(code, sum(known) / weight * 100) if known else None
+    return values
+
+
+def meal_allergens(ingredients: list[Ingredient]) -> list[FoodAllergen]:
+    """The ingredients' allergens; "contains" wins over "may contain"."""
+    presence = {}
+    for item, *_ in ingredients:
+        for allergen in item.allergens:
+            if presence.get(allergen.allergen_id) != AllergenPresence.CONTAINS:
+                presence[allergen.allergen_id] = allergen.presence
+    return [FoodAllergen(allergen_id=a, presence=p) for a, p in presence.items()]
+
+
+@bp.post("/api/meals")
+def save_meal():
+    """{id (null = new meal), name, portions, meal_type, brand, vegetarian_status, is_public,
+    is_favorite, recipe_steps, info, ingredients: [{food_item_id, quantity, unit, food_piece_id, overrides}]} -> {id}.
+
+    With ingredients, the meal's values are calculated from them and stored per 100 g, with one
+    portion = total weight / portions. Without ingredients its values, portion and allergens are
+    kept as they are (meals imported from meals.csv have values but no ingredients).
+    Journal days that already have the meal keep its old values (keep_journal_values)."""
+    user_id = current_user_id()
+    data = json_body()
+    with Session(engine) as db:
+        if data.get("id") is None:
+            meal = FoodItem(
+                item_type=ItemType.MEAL,
+                source=FoodSource.USER,
+                owner_user_id=user_id,
+                nutrition_basis=NutritionBasis.PER_PORTION,
+            )
+            db.add(meal)
+        else:
+            meal = own_custom_meal(db, as_id(data["id"]), user_id)
+            if meal is None:
+                raise ApiError(t("Meal not found"), 404)
+            keep_journal_values(db, meal)
+
+        meal.name = clean_text(data.get("name"), NAME_MAX, "Name")
+        if meal.name is None:
+            raise ApiError(t("Name can't be empty"))
+        meal.brand = clean_text(data.get("brand"), BRAND_MAX, "Brand")
+        try:
+            meal.meal_type = MealType(data["meal_type"]) if data.get("meal_type") else None
+            meal.vegetarian_status = VegetarianStatus(data.get("vegetarian_status") or "unknown")
+        except ValueError:
+            raise ApiError(t("Invalid type or diet")) from None
+        meal.visibility = Visibility.PUBLIC if data.get("is_public") else Visibility.PRIVATE
+        # null(): SQL NULL, not the JSON value null (the column's CHECK allows only an array or NULL).
+        meal.recipe_steps = [str(s).strip() for s in data.get("recipe_steps") or [] if str(s).strip()] or null()
+        meal.info = clean_text(data.get("info"), 60_000, "Info")  # TEXT column
+        portions = parse_number(data.get("portions"), "Portions")
+        if portions <= 0:
+            raise ApiError(t("Portions must be a number greater than 0"))
+
+        ingredients = []
+        for given in data.get("ingredients") or []:
+            item = usable_item(db, given.get("food_item_id"), user_id)
+            if item.item_type != ItemType.FOOD:
+                raise ApiError(t("A meal can't contain another meal"))
+            ingredients.append((item, *parse_amount(given, item), parse_overrides(given.get("overrides") or {})))
+
+        meal.ingredients = [
+            MealIngredient(
+                food=item,
+                position=position,
+                quantity=quantity,
+                unit=unit,
+                food_piece=piece,
+                overrides=[MealIngredientOverride(nutrient_code=c, value=v) for c, v in overrides.items()],
+            )
+            for position, (item, quantity, unit, piece, overrides) in enumerate(ingredients, start=1)
+        ]
+        if ingredients:
+            weight = sum(amount_in_grams(item, quantity, unit, piece) for item, quantity, unit, piece, _ in ingredients)
+            portion_size = (weight / portions).quantize(Decimal("0.01"))
+            if not 0 < portion_size < 10**7:  # food_items.portion_size is DECIMAL(9,2)
+                raise ApiError(t("Portions don't fit the meal's weight"))
+            for code, value in meal_values(ingredients, weight).items():
+                setattr(meal, code, value)
+            meal.nutrition_basis = NutritionBasis.PER_100G
+            meal.portion_size = portion_size
+            meal.portion_unit = PortionUnit.G
+            meal.allergens.clear()
+            db.flush()  # delete the old allergen rows before the new ones (same keys) are added
+            meal.allergens.extend(meal_allergens(ingredients))
+        db.flush()  # a new meal gets its id
+
+        favorite = db.get(Favorite, (user_id, meal.id))
+        if data.get("is_favorite") and favorite is None:
+            db.add(Favorite(user_id=user_id, food_item_id=meal.id))
+        elif not data.get("is_favorite") and favorite is not None:
+            db.delete(favorite)
+        db.commit()
+        return jsonify(id=meal.id)
+
+
+@bp.delete("/api/meals/<int:meal_id>")
+def delete_meal(meal_id: int):
+    """Soft delete: search, favorites and the composer don't find the meal any more, journal days
+    that already have it keep it. The message is shown on Home, where the page goes next."""
+    user_id = current_user_id()
+    with Session(engine) as db:
+        meal = own_custom_meal(db, meal_id, user_id)
+        if meal is None:
+            raise ApiError(t("Meal not found"), 404)
+        meal.deleted_at = func.now()
+        db.commit()
+    flash(t("Meal deleted"))
+    return jsonify(ok=True)

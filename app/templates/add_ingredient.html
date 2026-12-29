@@ -1,0 +1,83 @@
+{% extends "layout.html" %}
+
+{% block body %}
+
+<h2 class="pageTitle">{{ t("EDIT INGREDIENT" if config.ingredient else "ADD INGREDIENT") }}</h2>
+
+<main id="addIngredient">
+
+    <form id="ingredientForm" class="window" autocomplete="off">
+        <div id="nameBar">
+            <input type="text" id="ingredientName" placeholder="{{ t('Ingredient name...') }}" maxlength="255">
+            <button type="button" id="publicButton" class="iconButton" title="{{ t('Public: all users can find it') }}">P</button>
+            <button type="button" id="favoriteButton" class="iconButton favorite" title="{{ t('Favorite') }}">♥</button>
+            <button type="button" id="saveButton" class="iconButton" title="{{ t('Save') }}">
+                <svg viewBox="0 0 24 24"><path d="M11 3h2v10l3.6-3.6 1.4 1.4-6 6-6-6 1.4-1.4L11 13zM4 18h16v2H4z"/></svg>
+            </button>
+        </div>
+
+        <div id="specs">
+            <label>{{ t("Type:") }}
+                <select id="foodType" class="unitSelect">
+                    <option value="">–</option>
+                    {% for meal_type in config.meal_types %}
+                    <option value="{{ meal_type }}">{{ t(meal_type|capitalize) }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            <label>{{ t("Brand:") }} <input type="text" id="brand" list="brandList" maxlength="255"></label>
+            <datalist id="brandList"></datalist>
+            <label>{{ t("Values per:") }}
+                <select id="basis" class="unitSelect">
+                    <option value="100g">100 g</option>
+                    <option value="100ml">100 ml</option>
+                    <option value="piece">{{ t("1st piece") }}</option>
+                </select>
+            </label>
+            <label>{{ t("Diet:") }}
+                <select id="diet" class="unitSelect">
+                    <option value="unknown">–</option>
+                    <option value="vegetarian">{{ t("Vegetarian") }}</option>
+                    <option value="vegan">{{ t("Vegan") }}</option>
+                    <option value="non_vegetarian">{{ t("Non-vegetarian") }}</option>
+                </select>
+            </label>
+            <div id="allergenPicker">
+                {{ t("Allergens:") }} <button type="button" id="allergenButton" class="unitSelect">–</button>
+                <div id="allergenList" class="dropdown" hidden>
+                    {% for allergen in config.allergens %}
+                    <label><input type="checkbox" value="{{ allergen.id }}"> {{ t(allergen.name) }}</label>
+                    {% endfor %}
+                </div>
+            </div>
+            <label>{{ t("Pieces in:") }}
+                <select id="pieceUnit" class="unitSelect">
+                    <option value="g">g</option>
+                    <option value="ml">ml</option>
+                </select>
+            </label>
+        </div>
+
+        <!-- Piece sizes, e.g. "big piece" 60 g: the food can be measured in them -->
+        <div id="pieces">
+            <div id="pieceRows"></div>
+            <button type="button" id="addPiece" class="smallButton">{{ t("Add piece") }}</button>
+        </div>
+
+        <div id="valueHearts"></div>
+        <div id="valueFields"></div>
+
+        <hr class="divider">
+
+        <h4 class="formTitle">{{ t("INFO") }}</h4>
+        <textarea id="info" rows="4"></textarea>
+    </form>
+
+</main>
+
+<div id="message" hidden></div>
+
+<script id="pageConfig" type="application/json">{{ config|tojson }}</script>
+<script type="module" src="{{ url_for('static', filename='add_ingredient.js') }}"></script>
+
+{% endblock %}

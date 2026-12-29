@@ -1,0 +1,20 @@
+{% extends "layout.html" %}
+
+{% block body %}
+
+<main id="auth">
+    <form class="window authForm" method="post" action="/login">
+        <h2 class="formTitle">{{ t("LOG IN") }}</h2>
+        <label>{{ t("Username or email") }}
+            <input type="text" name="login" class="settingInput" value="{{ login or '' }}" maxlength="255" autocomplete="username" required autofocus>
+        </label>
+        <label>{{ t("Password") }}
+            <input type="password" name="password" class="settingInput" autocomplete="current-password" required>
+        </label>
+        {% if error %}<p class="authError">{{ error }}</p>{% endif %}
+        <button class="smallButton authButton">{{ t("Log in") }}</button>
+        <p class="authSwitch">{{ t("No account yet?") }} <a href="/register">{{ t("Register") }}</a></p>
+    </form>
+</main>
+
+{% endblock %}

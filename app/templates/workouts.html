@@ -1,0 +1,75 @@
+{% extends "layout.html" %}
+
+{% block body %}
+
+<h2 class="pageTitle">{{ t("WORKOUTS") }}</h2>
+
+<main id="workouts">
+
+    <section id="workoutsPanel" class="window">
+        <div id="importBar">
+            <button id="importButton" class="smallButton">{{ t("Import") }}</button>
+            <input type="file" id="importFile" accept=".csv" hidden>
+            <span id="fileName">{{ t("Strong CSV export") }}</span>
+        </div>
+
+        <!-- Each dropdown narrows the next one's list; the table below follows all three. ✕ clears one. -->
+        <div id="workoutFilters">
+            {% for key, label in [("date", "Date"), ("workout", "Workout name"), ("exercise", "Exercise name")] %}
+            {% if not loop.first %}<span class="filterArrow">→</span>{% endif %}
+            <div class="filterField">{{ t(label) }}
+                <div class="filterSelect">
+                    <select id="{{ key }}Filter" class="filterInput"><option value="">{{ t("All") }}</option></select>
+                    <button type="button" class="clearFilter" data-filter="{{ key }}" title="{{ t('Clear') }}" hidden>✕</button>
+                </div>
+            </div>
+            {% endfor %}
+            <button id="exerciseGraphsButton" class="smallButton graphButton">{{ t("Generate graphs") }}</button>
+        </div>
+
+        <!-- The chosen exercise across all dates -->
+        <div class="chartRow">
+            <figure>
+                <h3 id="oneRmTitle" class="formTitle">{{ t("1RM FOR EXERCISE") }}</h3>
+                <div id="oneRmChart" class="chartBox"><p class="chartEmpty">{{ t("Pick an exercise, then Generate graphs") }}</p></div>
+            </figure>
+            <figure>
+                <h3 id="maxWeightTitle" class="formTitle">{{ t("MAX WEIGHT FOR EXERCISE") }}</h3>
+                <div id="maxWeightChart" class="chartBox"><p class="chartEmpty">{{ t("Pick an exercise, then Generate graphs") }}</p></div>
+            </figure>
+        </div>
+
+        <hr class="divider">
+
+        <!-- The chosen workout name across all dates -->
+        <div class="chartRow">
+            <figure>
+                <h3 id="volumeTitle" class="formTitle">{{ t("TOTAL VOLUME FOR WORKOUT") }}</h3>
+                <div id="volumeChart" class="chartBox"><p class="chartEmpty">{{ t("Pick a workout name, then Generate graph") }}</p></div>
+            </figure>
+            <button id="volumeGraphButton" class="smallButton graphButton">{{ t("Generate graph") }}</button>
+        </div>
+
+        <hr class="divider">
+
+        <h3 id="setsTitle" class="formTitle">{{ t("ALL SETS") }}</h3>
+        <table id="setsTable">
+            <thead>
+                <tr>
+                    {% for column in ["Date", "Workout", "Duration", "Exercise", "Set", "Weight (kg)", "Reps", "1RM (kg)", "Distance (km)", "Time (s)"] %}
+                    <th>{{ t(column) }}</th>
+                    {% endfor %}
+                </tr>
+            </thead>
+            <tbody id="setsBody"></tbody>
+        </table>
+    </section>
+
+</main>
+
+<div id="message" hidden></div>
+
+<script id="pageConfig" type="application/json">{{ config|tojson }}</script>
+<script type="module" src="{{ url_for('static', filename='workouts.js') }}"></script>
+
+{% endblock %}

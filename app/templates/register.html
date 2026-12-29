@@ -1,0 +1,29 @@
+{% extends "layout.html" %}
+
+{% block body %}
+
+<main id="auth">
+    <form class="window authForm" method="post" action="/register">
+        <h2 class="formTitle">{{ t("REGISTER") }}</h2>
+        <label>{{ t("person|Name") }}
+            <input type="text" name="name" class="settingInput" value="{{ values.name or '' }}" maxlength="100" autocomplete="name" required autofocus>
+        </label>
+        <label>{{ t("Username") }}
+            <input type="text" name="nickname" class="settingInput" value="{{ values.nickname or '' }}" maxlength="40" autocomplete="username" required>
+        </label>
+        <label>{{ t("Email") }}
+            <input type="email" name="email" class="settingInput" value="{{ values.email or '' }}" maxlength="255" autocomplete="email" required>
+        </label>
+        <label>{{ t("Password") }}
+            <input type="password" name="password" class="settingInput" minlength="8" autocomplete="new-password" required>
+        </label>
+        <label>{{ t("Confirm password") }}
+            <input type="password" name="password_confirm" class="settingInput" minlength="8" autocomplete="new-password" required>
+        </label>
+        {% if error %}<p class="authError">{{ error }}</p>{% endif %}
+        <button class="smallButton authButton">{{ t("Register") }}</button>
+        <p class="authSwitch">{{ t("Already have an account?") }} <a href="/login">{{ t("Log in") }}</a></p>
+    </form>
+</main>
+
+{% endblock %}

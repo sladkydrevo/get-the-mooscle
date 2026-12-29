@@ -1,0 +1,101 @@
+{% extends "layout.html" %}
+
+{% block body %}
+
+<h2 class="pageTitle">{{ t("SETTINGS") }}</h2>
+
+<main id="settings">
+
+    <!-- Left side: the account and the profile the default targets are calculated from -->
+    <section id="profilePanel" class="window">
+        <div class="settingRow">
+            <label for="nickname">{{ t("Username:") }}</label>
+            <input type="text" id="nickname" class="settingInput" maxlength="40" autocomplete="off">
+        </div>
+        <div class="settingRow">
+            <label for="fullName">{{ t("Name:") }}</label>
+            <input type="text" id="fullName" class="settingInput" maxlength="100" autocomplete="off">
+        </div>
+        <div class="settingRow">
+            <label for="password">{{ t("Change password:") }}</label>
+            <input type="password" id="password" class="settingInput" autocomplete="new-password" placeholder="{{ t('unchanged') }}">
+        </div>
+        <div class="settingRow">
+            <label for="passwordConfirm">{{ t("Confirm password:") }}</label>
+            <input type="password" id="passwordConfirm" class="settingInput" autocomplete="new-password">
+        </div>
+
+        <hr class="divider">
+
+        <div class="settingRow">
+            <label for="age">{{ t("Age:") }}</label>
+            <span><input type="text" id="age" class="amountInput" inputmode="numeric"> {{ t("years") }}</span>
+        </div>
+        <div class="settingRow">
+            <label for="sex">{{ t("Sex:") }}</label>
+            <select id="sex" class="unitSelect">
+                <option value="">–</option>
+                <option value="female">{{ t("Female") }}</option>
+                <option value="male">{{ t("Male") }}</option>
+                <option value="other">{{ t("Other") }}</option>
+            </select>
+        </div>
+        <div class="settingRow">
+            <label for="weight_kg">{{ t("Weight:") }}</label>
+            <span><input type="text" id="weight_kg" class="amountInput" inputmode="decimal"> kg</span>
+        </div>
+        <div class="settingRow">
+            <label for="height_cm">{{ t("Height:") }}</label>
+            <span><input type="text" id="height_cm" class="amountInput" inputmode="decimal"> cm</span>
+        </div>
+        <div class="settingRow">
+            <label for="body_fat_pct">{{ t("Body fat:") }}</label>
+            <span><input type="text" id="body_fat_pct" class="amountInput" inputmode="decimal" placeholder="{{ t('optional') }}"> %</span>
+        </div>
+        <div class="settingRow">
+            <label for="muscle_pct">{{ t("Body muscle:") }}</label>
+            <span><input type="text" id="muscle_pct" class="amountInput" inputmode="decimal" placeholder="{{ t('optional') }}"> %</span>
+        </div>
+        <div class="settingRow">
+            <label for="activity_level">{{ t("Activity:") }}</label>
+            <select id="activity_level" class="unitSelect">
+                <option value="">–</option>
+                <option value="sedentary">{{ t("Sedentary (little or no exercise)") }}</option>
+                <option value="light">{{ t("Light (exercise 1–3 days a week)") }}</option>
+                <option value="moderate">{{ t("Moderate (exercise 3–5 days a week)") }}</option>
+                <option value="active">{{ t("Active (exercise 6–7 days a week)") }}</option>
+                <option value="very_active">{{ t("Very active (hard exercise or physical job)") }}</option>
+            </select>
+        </div>
+        <div class="settingRow">
+            <label for="bmr_kcal">BMR:</label>
+            <span><input type="text" id="bmr_kcal" class="amountInput" inputmode="numeric" placeholder="{{ t('optional') }}"> kcal</span>
+        </div>
+
+        <button id="saveSettings" class="smallButton">{{ t("Save") }}</button>
+    </section>
+
+    <!-- Right side: the targets; an empty field uses the value calculated from the profile -->
+    <section id="targetsPanel" class="window">
+        <h4 class="formTitle">{{ t("MACRONUTRIENT TARGETS") }}</h4>
+        <p class="settingsHint">{{ t("An empty field uses the value calculated from your profile (shown in grey).") }}</p>
+        <div id="macroTargets" class="targetGrid"></div>
+        <div class="extraHeartRow">
+            <label for="extraHeart">{{ t("8th heart on Home:") }}</label>
+            <select id="extraHeart" class="unitSelect"></select>
+        </div>
+
+        <hr class="divider">
+
+        <h4 class="formTitle">{{ t("MICRONUTRIENT TARGETS") }}</h4>
+        <div id="microTargets" class="targetGrid"></div>
+    </section>
+
+</main>
+
+<div id="message" hidden></div>
+
+<script id="pageConfig" type="application/json">{{ config|tojson }}</script>
+<script type="module" src="{{ url_for('static', filename='settings.js') }}"></script>
+
+{% endblock %}

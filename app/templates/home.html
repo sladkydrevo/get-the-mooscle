@@ -1,0 +1,42 @@
+{% extends "layout.html" %}
+
+{% block body %}
+
+<main id="home">
+
+    <!-- Left side: search and results -->
+    {% with meals_allowed = true %}{% include "foods_panel.html" %}{% endwith %}
+
+    <!-- Right side: the selected day -->
+    <section id="day">
+        <div id="dayTop" class="window">
+            <div id="dateBar">
+                <button id="previousDay" class="dateButton" title="{{ t('Previous day') }}">&lt;</button>
+                <h2 id="dateLabel"></h2>
+                <button id="nextDay" class="dateButton" title="{{ t('Next day') }}">&gt;</button>
+            </div>
+            <div id="hearts"></div>
+            <button id="microsToggle" class="tabButton" title="{{ t('Micros') }}">▼</button>
+            <div id="micros" hidden></div>
+        </div>
+
+        <div id="journal" class="window">
+            <div id="journalHeader">
+                <span>{{ t("Name") }}</span>
+                <span>kcal</span>
+                <button id="journalAction" class="iconButton" title="{{ t('Add meal') }}">
+                    <svg viewBox="0 0 24 24"><path d="M11 5h2v14h-2zM5 11h14v2H5z"/></svg>
+                </button>
+            </div>
+            <div id="journalMeals"></div>
+        </div>
+    </section>
+
+</main>
+
+<div id="message" hidden></div>
+
+<script id="pageConfig" type="application/json">{{ config|tojson }}</script>
+<script type="module" src="{{ url_for('static', filename='home.js') }}"></script>
+
+{% endblock %}

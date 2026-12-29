@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+    <title>getTheMooscle</title>
+    <meta charset="utf-8">
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+
+<body>
+
+<header id="pageHeader">
+    <h1 id="appName"><a href="/home">getTheMooscle</a></h1>
+    <div id="headerRight">
+        <!-- The page's language, kept in a cookie (__init__.py, translations.py) -->
+        <div id="languageSwitch">
+            {% for code in ["cs", "en"] %}
+            <a href="/language/{{ code }}" class="iconButton{% if code == lang %} on{% endif %}">{{ code|upper }}</a>
+            {% endfor %}
+        </div>
+        {% if session.user_id %}
+        <details id="navigation">
+            <summary title="{{ t('Menu') }}">☰</summary>
+            <nav>
+                <a href="/home">{{ t("Home") }}</a>
+                <a href="/compose-meal">{{ t("Compose meal") }}</a>
+                <a href="/add-ingredient">{{ t("Add ingredient") }}</a>
+                <a href="/workouts">{{ t("Workouts") }}</a>
+                <a href="/settings">{{ t("Settings") }}</a>
+                <a href="/logout" id="logout">{{ t("Log out") }}</a>
+            </nav>
+        </details>
+        {% endif %}
+    </div>
+</header>
+
+<script id="texts" type="application/json">{{ js_texts|tojson }}</script> {# Czech texts for static/common.js's t() #}
+
+{% block body %}{% endblock %}
+
+</body>
+</html>
