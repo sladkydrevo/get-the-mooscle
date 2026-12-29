@@ -38,10 +38,10 @@
 
 ## Structural elements
 **Header** – getTheMooscle name on top of every page  
-**Navigation** – a button (three horizontal lines) on right top of every page - expand to show a navigation for all of the pages
+**Navigation** – a button (three horizontal lines) on right top of every page – expand to show a navigation for all of the pages
 
 
-# Technical requirements - database, authentication, APIs, integrations, etc.
+# Technical requirements – database, authentication, APIs, integrations, etc.
 - everything updates without refreshing page (macros and micros values, journal, graphs, etc.)
 - MySQL
 - OFF API

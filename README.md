@@ -1,4 +1,4 @@
-# Get the Mooscle
+# getTheMooscle
 
 A web app for tracking what you eat and how you train. You log foods and meals into a daily journal, see calories, macros and micronutrients against your targets as hearts, build your own meals from ingredients, and import workouts from the Strong app. The UI is in Czech and English.
 

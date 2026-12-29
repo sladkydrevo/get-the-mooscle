@@ -7,8 +7,7 @@ User is able to create daily entries of meals to track their caloric, macro, and
 
 Some buttons also enable users to get to other functionalities/pages such as Custom meal composer.
 
-# Design
-## Reference
+# Design – reference
 - docs/design/home.png
 - docs/design/expanded-day-food.png
 - docs/design/empty-heart.jpeg
@@ -59,7 +58,7 @@ Some buttons also enable users to get to other functionalities/pages such as Cus
     - each line has a select button –> food will be added to Journal with the specified amount
 - **on click:** shows `Food info window` –> click again, on another Tile, or elsewhere to close the window
 - **drag and drop:** move it onto a daytime meal line (or one of its foods) in the Journal (identical to `SELECT`); dropped below the last meal, it goes into a new meal ("MEAL" + the next unused number)
-- selecting automatically closes Food info window
+- selecting automatically closes `Food info window`
 - adding a food to the Journal updates all nutritional values in Journal immediately
 
 ### Food info window
@@ -89,7 +88,7 @@ Some buttons also enable users to get to other functionalities/pages such as Cus
 - hearts are rounded by a bar that is being filled based on how much it's close to the target value (set in the Settings)
 - the filled part of the bar is a cyan → violet → magenta gradient, the rest dim; it fills from the top notch of the heart counter-clockwise (see half-filled-heart.jpeg)
 - if the value is exceeded by more than 20 %, the bar turns red (the heart's background stays the same)
-- has expand button at the bottom – shows Micros field under
+- has `expand` button at the bottom – shows `Micros field` under
 
 ### Micros field
 - shows list of the micros and their values calculated from selected date's intake: every nutrient from NUTRIENTS.md except kcal, kJ and the nutrients of the seven fixed small hearts
@@ -110,7 +109,7 @@ Some buttons also enable users to get to other functionalities/pages such as Cus
 - uppercase meal name (e.g. "BREAKFAST", "MEAL 2")
 - `expand` button in the middle – if clicked, foods for that daytime are hidden/shown under this meal; meals are expanded by default
 - calories
-- `pencil` icon – opens options with "Copy", "Paste", "Create custom meal", "Rename", "Remove"
+- `pencil` icon – opens options with `Copy`, `Paste`, `Create custom meal`, `Rename`, `Remove`
 - `tick` field
 - `X` button – removes the meal with its foods (asks first if it has foods)
 - **drag and drop:** move it above or below another meal line to reorder the meals
