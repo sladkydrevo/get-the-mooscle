@@ -8,8 +8,10 @@ checks everything again and stores the values per 100 g / 100 ml.
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Literal
 
 from flask import Blueprint, flash, jsonify, redirect, render_template, request
+from pydantic import BaseModel
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
@@ -36,7 +38,8 @@ from db.nutrients import fill_derived, round_to_column
 from app.home import (
     NUTRIENT_LABELS,
     ApiError,
-    as_id,
+    Id,
+    Typed,
     current_user_id,
     is_admin,
     json_body,
@@ -112,17 +115,21 @@ def parse_value(text, label: str, decimals: int) -> Decimal | None:
     return number
 
 
-def parse_pieces(given) -> list[tuple[int | None, str, Decimal]]:
+class PieceBody(BaseModel):
+    id: Id | None = None  # None: a new piece
+    name: str | None = None
+    size: Typed = None
+
+
+def parse_pieces(given: list[PieceBody]) -> list[tuple[int | None, str, Decimal]]:
     """[{id (null = new), name, size}] -> [(id, name, size)]; an empty name is "piece"."""
-    if not isinstance(given, list) or not all(isinstance(piece, dict) for piece in given):
-        raise ApiError(t("Invalid request"))
     pieces = []
     for piece in given:
-        name = clean_text(piece.get("name"), PIECE_NAME_MAX, "A piece's name") or "piece"
-        size = parse_value(piece.get("size"), t("Size of {name}", name=name), 2)
+        name = clean_text(piece.name, PIECE_NAME_MAX, "A piece's name") or "piece"
+        size = parse_value(piece.size, t("Size of {name}", name=name), 2)
         if not size:
             raise ApiError(t("Size of {name} must be greater than 0", name=name))
-        pieces.append((piece.get("id"), name, size))
+        pieces.append((piece.id, name, size))
     return pieces
 
 
@@ -147,6 +154,22 @@ def save_pieces(db: Session, item: FoodItem, pieces: list[tuple[int | None, str,
     item.pieces = kept
 
 
+class IngredientBody(BaseModel):
+    id: Id | None = None  # None: a new ingredient
+    name: str | None = None
+    meal_type: MealType | None = None
+    brand: str | None = None
+    vegetarian_status: VegetarianStatus = VegetarianStatus.UNKNOWN
+    basis: Literal["100g", "100ml", "piece"]
+    piece_unit: Literal["g", "ml"] | None = None
+    pieces: list[PieceBody] = []
+    values: dict[str, Typed] = {}
+    allergen_ids: list[Id] = []
+    is_public: bool = False
+    is_favorite: bool = False
+    info: str | None = None
+
+
 @bp.post("/api/ingredients")
 def save_ingredient():
     """{id (null = new ingredient), name, meal_type, brand, vegetarian_status, basis ('100g' | '100ml' | 'piece'),
@@ -155,18 +178,16 @@ def save_ingredient():
     Values entered per piece are per the first piece and are converted to per 100 g / 100 ml of the
     pieces' unit. Journal days that already have the ingredient keep its old values."""
     user_id = current_user_id()
-    data = json_body()
-    name = clean_text(data.get("name"), NAME_MAX, "Name")
+    data = json_body(IngredientBody)
+    name = clean_text(data.name, NAME_MAX, "Name")
     if name is None:
         raise ApiError(t("Name can't be empty"))
 
-    basis = data.get("basis")
-    if basis not in ("100g", "100ml", "piece"):
-        raise ApiError(t("Invalid request"))
-    pieces = parse_pieces(data.get("pieces") or [])
+    basis = data.basis
+    pieces = parse_pieces(data.pieces)
     if basis == "piece":
-        unit = data.get("piece_unit")
-        if unit not in ("g", "ml"):
+        unit = data.piece_unit
+        if unit is None:
             raise ApiError(t("Invalid request"))
         if not pieces:
             raise ApiError(t("Add a piece: the values are per the first piece"))
@@ -174,8 +195,8 @@ def save_ingredient():
         unit = "g" if basis == "100g" else "ml"
     per_piece = pieces[0][2] if basis == "piece" else None
 
-    given = data.get("values") or {}
-    if not isinstance(given, dict) or not set(given) <= set(NUTRIENT_CODES):
+    given = data.values
+    if not set(given) <= set(NUTRIENT_CODES):
         raise ApiError(t("Invalid request"))
     values = {
         code: parse_value(given.get(code), NUTRIENT_LABELS[code], 2 if code in ("kcal", "kj") else 3)
@@ -199,35 +220,27 @@ def save_ingredient():
             if values[code] is None:
                 raise ApiError(t("{label} is too big for this piece size", label=t(NUTRIENT_LABELS[code])))
 
-    try:
-        meal_type = MealType(data["meal_type"]) if data.get("meal_type") else None
-        diet = VegetarianStatus(data.get("vegetarian_status") or "unknown")
-    except ValueError:
-        raise ApiError(t("Invalid type or diet")) from None
-    allergen_ids = data.get("allergen_ids") or []
-    if not isinstance(allergen_ids, list):
-        raise ApiError(t("Invalid request"))
-    allergen_ids = {as_id(a) for a in allergen_ids}
+    allergen_ids = set(data.allergen_ids)
 
     with Session(engine) as db:
         if not allergen_ids <= set(db.scalars(select(Allergen.id))):
             raise ApiError(t("Invalid allergen"))
-        if data.get("id") is None:
+        if data.id is None:
             item = FoodItem(item_type=ItemType.FOOD, source=FoodSource.USER, owner_user_id=user_id)
             db.add(item)
         else:
-            item = editable_ingredient(db, as_id(data["id"]), user_id)
+            item = editable_ingredient(db, data.id, user_id)
             if item is None:
                 raise ApiError(t("Ingredient not found"), 404)
             keep_journal_values(db, item)
         if item.source == FoodSource.USER:  # the others are always public
-            item.visibility = Visibility.PUBLIC if data.get("is_public") else Visibility.PRIVATE
+            item.visibility = Visibility.PUBLIC if data.is_public else Visibility.PRIVATE
         item.name = name
-        item.brand = clean_text(data.get("brand"), BRAND_MAX, "Brand")
-        item.meal_type = meal_type
-        item.vegetarian_status = diet
+        item.brand = clean_text(data.brand, BRAND_MAX, "Brand")
+        item.meal_type = data.meal_type
+        item.vegetarian_status = data.vegetarian_status
         item.nutrition_basis = NutritionBasis.PER_100G if unit == "g" else NutritionBasis.PER_100ML
-        item.info = clean_text(data.get("info"), 60_000, "Info")  # TEXT column
+        item.info = clean_text(data.info, 60_000, "Info")  # TEXT column
         for code, value in values.items():
             setattr(item, code, value)
         # A ticked allergen "contains"; one the ingredient already had keeps its presence ("may contain").
@@ -241,9 +254,9 @@ def save_ingredient():
         db.flush()  # a new ingredient gets its id
 
         favorite = db.get(Favorite, (user_id, item.id))
-        if data.get("is_favorite") and favorite is None:
+        if data.is_favorite and favorite is None:
             db.add(Favorite(user_id=user_id, food_item_id=item.id))
-        elif not data.get("is_favorite") and favorite is not None:
+        elif not data.is_favorite and favorite is not None:
             db.delete(favorite)
         db.commit()
         return jsonify(id=item.id)

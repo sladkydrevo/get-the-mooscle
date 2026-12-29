@@ -10,6 +10,7 @@ from datetime import date
 from decimal import Decimal
 
 from flask import Blueprint, jsonify, render_template
+from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 from werkzeug.security import generate_password_hash
@@ -25,7 +26,7 @@ from db.models import (
     User,
     UserNutrientTarget,
 )
-from app.home import HEART_NUTRIENTS, NUTRIENT_LABELS, ApiError, current_user_id, json_body, num, page_config
+from app.home import HEART_NUTRIENTS, NUTRIENT_LABELS, ApiError, Typed, current_user_id, json_body, num, page_config
 from app.translations import t
 
 bp = Blueprint("settings", __name__)
@@ -90,35 +91,53 @@ def settings_page():
     return render_template("settings.html", config=config)
 
 
-def profile_number(data: dict, key: str) -> Decimal | None:
+class TargetBody(BaseModel):
+    value: Typed
+    type: TargetType
+    is_calculated: bool = False
+
+
+class SettingsBody(BaseModel):
+    nickname: str | None = None
+    name: str | None = None
+    password: str = ""
+    password_confirm: str = ""
+    age: Typed = None
+    sex: Sex | None = None
+    height_cm: Typed = None
+    activity_level: ActivityLevel | None = None
+    bmr_kcal: Typed = None
+    weight_kg: Typed = None
+    body_fat_pct: Typed = None
+    muscle_pct: Typed = None
+    extra_heart: str | None = None
+    targets: dict[str, TargetBody] = {}
+
+
+def profile_number(data: SettingsBody, key: str) -> Decimal | None:
     """Empty -> None; else a number in the field's range, rounded to its decimal places."""
     label, lowest, highest, places = PROFILE_NUMBERS[key]
-    if str(data.get(key) or "").strip() == "":
+    value = getattr(data, key)
+    if str(value or "").strip() == "":
         return None
-    number = parse_number(data[key], label).quantize(Decimal(1).scaleb(-places))
+    number = parse_number(value, label).quantize(Decimal(1).scaleb(-places))
     if not lowest <= number <= highest:
         raise ApiError(t("{label} must be from {lowest} to {highest}", label=t(label), lowest=lowest, highest=highest))
     return number
 
 
-def parse_targets(given) -> list[UserNutrientTarget]:
+def parse_targets(given: dict[str, TargetBody]) -> list[UserNutrientTarget]:
     """{code: {value, type, is_calculated}}: only the nutrients that have a target."""
-    if not isinstance(given, dict) or not set(given) <= set(TARGET_CODES):
+    if not set(given) <= set(TARGET_CODES):
         raise ApiError(t("Invalid request"))
     targets = []
     for code, target in given.items():
-        if not isinstance(target, dict):
-            raise ApiError(t("Invalid request"))
-        value = parse_number(target.get("value"), NUTRIENT_LABELS[code]).quantize(Decimal("0.001"))
+        value = parse_number(target.value, NUTRIENT_LABELS[code]).quantize(Decimal("0.001"))
         if not 0 <= value <= MAX_TARGET:
             raise ApiError(t("{label} target must be from 0 to {highest}", label=t(NUTRIENT_LABELS[code]), highest=MAX_TARGET))
-        try:
-            target_type = TargetType(target.get("type"))
-        except ValueError:
-            raise ApiError(t("Invalid target type")) from None
         targets.append(UserNutrientTarget(
-            nutrient_code=code, target_value=value, target_type=target_type,
-            is_calculated=bool(target.get("is_calculated")),
+            nutrient_code=code, target_value=value, target_type=target.type,
+            is_calculated=target.is_calculated,
         ))
     return targets
 
@@ -131,27 +150,22 @@ def save_settings():
     The targets replace all of the user's targets. Weight, body fat and muscle go to today's body log
     when they differ from the latest one (so their history is kept)."""
     user_id = current_user_id()
-    data = json_body()
-    nickname = clean_text(data.get("nickname"), 40, "Username")
-    name = clean_text(data.get("name"), 100, "person|Name")
+    data = json_body(SettingsBody)
+    nickname = clean_text(data.nickname, 40, "Username")
+    name = clean_text(data.name, 100, "person|Name")
     if nickname is None or name is None:
         raise ApiError(t("Username and name can't be empty"))
     check_nickname(nickname)
-    password = str(data.get("password") or "")
+    password = data.password
     if password and len(password) < PASSWORD_MIN:
         raise ApiError(t("The password must have at least {n} characters", n=PASSWORD_MIN))
-    if password != str(data.get("password_confirm") or ""):
+    if password != data.password_confirm:
         raise ApiError(t("The passwords don't match"))
     numbers = {key: profile_number(data, key) for key in PROFILE_NUMBERS}
-    try:
-        sex = Sex(data["sex"]) if data.get("sex") else None
-        activity = ActivityLevel(data["activity_level"]) if data.get("activity_level") else None
-    except ValueError:
-        raise ApiError(t("Invalid sex or activity")) from None
-    extra_heart = data.get("extra_heart") or None
+    extra_heart = data.extra_heart or None
     if extra_heart is not None and extra_heart not in EXTRA_HEART_CHOICES:
         raise ApiError(t("Invalid 8th heart"))
-    targets = parse_targets(data.get("targets") or {})
+    targets = parse_targets(data.targets)
 
     with Session(engine) as db:
         if db.scalar(select(User.id).where(User.nickname == nickname, User.id != user_id)):
@@ -162,9 +176,9 @@ def save_settings():
         if password:
             user.password_hash = generate_password_hash(password)
         user.age = numbers["age"]
-        user.sex = sex
+        user.sex = data.sex
         user.height_cm = numbers["height_cm"]
-        user.activity_level = activity
+        user.activity_level = data.activity_level
         user.bmr_kcal = numbers["bmr_kcal"]
         user.extra_heart_nutrient = extra_heart
 

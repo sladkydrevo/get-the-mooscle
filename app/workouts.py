@@ -13,6 +13,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from flask import Blueprint, jsonify, render_template
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -82,13 +83,17 @@ def duration_seconds(text: str, line: int) -> int | None:
     return hours * 3600 + minutes * 60 + seconds or None
 
 
+class ImportBody(BaseModel):
+    csv: str = ""
+
+
 @bp.post("/api/workouts/import")
 def import_strong():
     """{csv: the file's text} -> {imported, skipped}. One row is one set; the rows of one session
     share Date and Workout Name. A session already saved (same date and name) is skipped, so a newer
     export of the whole history adds only the new workouts. Nothing is saved if any row is wrong."""
     user_id = current_user_id()
-    reader = csv.DictReader(io.StringIO(str(json_body().get("csv") or "").lstrip("﻿")))
+    reader = csv.DictReader(io.StringIO(json_body(ImportBody).csv.lstrip("﻿")))
     missing = [c for c in STRONG_COLUMNS if c not in (reader.fieldnames or [])]
     if missing:
         raise ApiError(t("This isn't a Strong CSV export (missing columns: {columns})", columns=", ".join(missing)))

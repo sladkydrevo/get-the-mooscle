@@ -19,6 +19,7 @@ from flask import (
     request,
     session,
 )
+from pydantic import BaseModel, StrictInt, ValidationError
 from sqlalchemy import and_, case, delete, func, null, or_, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -191,11 +192,18 @@ def tile(item: FoodItem, is_favorite: bool, user_id: int, admin: bool = False) -
     }
 
 
-def json_body() -> dict:
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        raise ApiError(t("Invalid request"))
-    return data
+Id = StrictInt  # an id in a request: a whole number (not "5", 5.0 or true)
+Typed = str | int | float | None  # a value as the user typed it: the parse functions check it
+
+
+def json_body[M: BaseModel](model: type[M]) -> M:
+    """The request's JSON as `model`. A wrong shape (a missing field, a wrong type) is "Invalid request":
+    the pages always send the right one. What the user typed is checked by the parse functions,
+    with a message that says what's wrong."""
+    try:
+        return model.model_validate(request.get_json(silent=True))
+    except ValidationError:
+        raise ApiError(t("Invalid request")) from None
 
 
 def parse_date(text) -> date:
@@ -205,11 +213,21 @@ def parse_date(text) -> date:
         raise ApiError(t("Invalid date")) from None
 
 
-def parse_amount(data: dict, item: FoodItem) -> tuple[Decimal, QuantityUnit, FoodPiece | None]:
+class Amount(BaseModel):
+    quantity: Typed
+    unit: QuantityUnit
+    food_piece_id: Id | None = None
+
+
+class FoodAmount(Amount):
+    food_item_id: Id
+
+
+def parse_amount(amount: Amount, item: FoodItem) -> tuple[Decimal, QuantityUnit, FoodPiece | None]:
     """quantity > 0 (decimal comma or dot), a unit the item supports and, for unit 'piece',
     which of the item's pieces (food_piece_id)."""
     try:
-        quantity = Decimal(str(data.get("quantity")).strip().replace(",", "."))
+        quantity = Decimal(str(amount.quantity).strip().replace(",", "."))
     except InvalidOperation:
         raise ApiError(t("Amount must be a number greater than 0")) from None
     if not quantity.is_finite() or not 0 < quantity < 10**7:
@@ -223,35 +241,28 @@ def parse_amount(data: dict, item: FoodItem) -> tuple[Decimal, QuantityUnit, Foo
         units.add(QuantityUnit.ML if item.nutrition_basis == NutritionBasis.PER_100ML else QuantityUnit.G)
     if item.pieces:
         units.add(QuantityUnit.PIECE)
-    if data.get("unit") not in units:
-        raise ApiError(t("{name} can't be measured in {unit}", name=item.name, unit=data.get("unit")))
-    unit = QuantityUnit(data["unit"])
+    if amount.unit not in units:
+        raise ApiError(t("{name} can't be measured in {unit}", name=item.name, unit=amount.unit))
     piece = None
-    if unit == QuantityUnit.PIECE:
-        piece = next((p for p in item.pieces if p.id == data.get("food_piece_id")), None)
+    if amount.unit == QuantityUnit.PIECE:
+        piece = next((p for p in item.pieces if p.id == amount.food_piece_id), None)
         if piece is None:
             raise ApiError(t("{name} doesn't have this piece size", name=item.name))
-    return quantity, unit, piece
+    return quantity, amount.unit, piece
 
 
-def as_id(value) -> int:
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise ApiError(t("Invalid id"))
-    return value
-
-
-def usable_item(db: Session, item_id, user_id: int) -> FoodItem:
-    item = db.scalar(select(FoodItem).where(FoodItem.id == as_id(item_id), visible(user_id)))
+def usable_item(db: Session, item_id: int, user_id: int) -> FoodItem:
+    item = db.scalar(select(FoodItem).where(FoodItem.id == item_id, visible(user_id)))
     if item is None:
         raise ApiError(t("Food not found"), 404)
     return item
 
 
-def journal_item(db: Session, item_id, user_id: int) -> FoodItem:
+def journal_item(db: Session, item_id: int, user_id: int) -> FoodItem:
     """An item to paste into the journal: a usable one, a hidden copy of one (copied from an
     old journal day, with the values it had then), or one already in the user's journal
     (e.g. a deleted meal: the journal keeps it)."""
-    item = db.get(FoodItem, as_id(item_id))
+    item = db.get(FoodItem, item_id)
     if item is None:
         raise ApiError(t("Food not found"), 404)
     in_journal = db.scalar(
@@ -263,15 +274,15 @@ def journal_item(db: Session, item_id, user_id: int) -> FoodItem:
     return item
 
 
-def own_meal(db: Session, meal_id, user_id: int) -> JournalMeal:
-    meal = db.get(JournalMeal, as_id(meal_id))
+def own_meal(db: Session, meal_id: int, user_id: int) -> JournalMeal:
+    meal = db.get(JournalMeal, meal_id)
     if meal is None or meal.user_id != user_id:
         raise ApiError(t("Meal not found"), 404)
     return meal
 
 
-def own_entry(db: Session, entry_id, user_id: int) -> DailyEntry:
-    entry = db.get(DailyEntry, as_id(entry_id))
+def own_entry(db: Session, entry_id: int, user_id: int) -> DailyEntry:
+    entry = db.get(DailyEntry, entry_id)
     if entry is None or entry.journal_meal.user_id != user_id:
         raise ApiError(t("Food not found in the journal"), 404)
     return entry
@@ -589,13 +600,18 @@ def get_day(day: str):
     return jsonify(date=journal_date.isoformat(), meals=meals, **targets)
 
 
+class JournalMealBody(BaseModel):
+    date: str | None = None  # only for a new meal
+    name: str | None = None
+
+
 @bp.post("/api/journal-meals")
 def create_journal_meal():
     """{date, name}: empty name = "MEAL" + number."""
     user_id = current_user_id()
-    data = json_body()
+    data = json_body(JournalMealBody)
     with Session(engine) as db:
-        meal = create_meal(db, user_id, parse_date(data.get("date")), data.get("name"))
+        meal = create_meal(db, user_id, parse_date(data.date), data.name)
         db.commit()
         return jsonify(id=meal.id)
 
@@ -604,12 +620,17 @@ def create_journal_meal():
 def rename_journal_meal(meal_id: int):
     """{name}"""
     user_id = current_user_id()
-    data = json_body()
+    data = json_body(JournalMealBody)
     with Session(engine) as db:
         meal = own_meal(db, meal_id, user_id)
-        meal.name = check_meal_name(db, user_id, meal.journal_date, data.get("name"), renaming=meal)
+        meal.name = check_meal_name(db, user_id, meal.journal_date, data.name, renaming=meal)
         db.commit()
     return jsonify(ok=True)
+
+
+class EntryBody(FoodAmount):
+    date: str | None = None
+    journal_meal_id: Id | None = None
 
 
 @bp.post("/api/entries")
@@ -617,14 +638,14 @@ def add_journal_entry():
     """{date, journal_meal_id, food_item_id, quantity, unit, food_piece_id}. Without journal_meal_id,
     the food goes into a new meal ("MEAL" + number)."""
     user_id = current_user_id()
-    data = json_body()
+    data = json_body(EntryBody)
     with Session(engine) as db:
-        item = usable_item(db, data.get("food_item_id"), user_id)
+        item = usable_item(db, data.food_item_id, user_id)
         amount = parse_amount(data, item)
-        if data.get("journal_meal_id") is not None:
-            meal = own_meal(db, data["journal_meal_id"], user_id)
+        if data.journal_meal_id is not None:
+            meal = own_meal(db, data.journal_meal_id, user_id)
         else:
-            meal = create_meal(db, user_id, parse_date(data.get("date")), "")
+            meal = create_meal(db, user_id, parse_date(data.date), "")
         add_entry(db, meal, item, *amount)
         db.commit()
     return jsonify(ok=True)
@@ -634,7 +655,7 @@ def add_journal_entry():
 def change_journal_entry(entry_id: int):
     """{quantity, unit, food_piece_id}"""
     user_id = current_user_id()
-    data = json_body()
+    data = json_body(Amount)
     with Session(engine) as db:
         entry = own_entry(db, entry_id, user_id)
         entry.quantity, entry.unit, entry.food_piece = parse_amount(data, entry.food_item)
@@ -642,18 +663,28 @@ def change_journal_entry(entry_id: int):
     return jsonify(ok=True)
 
 
+class RemoveBody(BaseModel):
+    meal_ids: list[Id] = []
+    entry_ids: list[Id] = []
+
+
 @bp.post("/api/journal/remove")
 def remove_from_journal():
     """{meal_ids, entry_ids}: removes them all, or nothing if one can't be removed."""
     user_id = current_user_id()
-    data = json_body()
+    data = json_body(RemoveBody)
     with Session(engine) as db:
-        for entry_id in data.get("entry_ids", []):
+        for entry_id in data.entry_ids:
             db.delete(own_entry(db, entry_id, user_id))
-        for meal_id in data.get("meal_ids", []):
+        for meal_id in data.meal_ids:
             db.delete(own_meal(db, meal_id, user_id))  # its entries are deleted by the database (CASCADE)
         db.commit()
     return jsonify(ok=True)
+
+
+class PasteBody(BaseModel):
+    journal_meal_id: Id
+    entries: list[FoodAmount] = []
 
 
 @bp.post("/api/journal/paste")
@@ -662,14 +693,24 @@ def paste_into_journal():
     (also the foods of copied meals) are added to the meal journal_meal_id, as they were in the
     journal (a hidden copy stays the copy, with the values it had)."""
     user_id = current_user_id()
-    data = json_body()
+    data = json_body(PasteBody)
     with Session(engine) as db:
-        meal = own_meal(db, data.get("journal_meal_id"), user_id)
-        for copied in data.get("entries", []):
-            item = journal_item(db, copied.get("food_item_id"), user_id)
+        meal = own_meal(db, data.journal_meal_id, user_id)
+        for copied in data.entries:
+            item = journal_item(db, copied.food_item_id, user_id)
             add_entry(db, meal, item, *parse_amount(copied, item))
         db.commit()
     return jsonify(ok=True)
+
+
+class MealOrder(BaseModel):
+    id: Id | None = None
+    entry_ids: list[Id] = []
+
+
+class OrderBody(BaseModel):
+    date: str | None = None
+    meals: list[MealOrder] = []
 
 
 @bp.post("/api/journal/order")
@@ -678,20 +719,24 @@ def order_journal():
     in their new order. A food listed under another meal is moved there; id null = a new
     meal ("MEAL" + number)."""
     user_id = current_user_id()
-    data = json_body()
+    data = json_body(OrderBody)
     with Session(engine) as db:
-        for meal_position, ordered in enumerate(data.get("meals", []), start=1):
-            if ordered.get("id") is None:
-                meal = create_meal(db, user_id, parse_date(data.get("date")), "")
+        for meal_position, ordered in enumerate(data.meals, start=1):
+            if ordered.id is None:
+                meal = create_meal(db, user_id, parse_date(data.date), "")
             else:
-                meal = own_meal(db, ordered.get("id"), user_id)
+                meal = own_meal(db, ordered.id, user_id)
             meal.position = meal_position
-            for position, entry_id in enumerate(ordered.get("entry_ids", []), start=1):
+            for position, entry_id in enumerate(ordered.entry_ids, start=1):
                 entry = own_entry(db, entry_id, user_id)
                 entry.journal_meal = meal
                 entry.position = position
         db.commit()
     return jsonify(ok=True)
+
+
+class EntryIdsBody(BaseModel):
+    entry_ids: list[Id] = []
 
 
 @bp.post("/api/composer-draft")
@@ -702,11 +747,11 @@ def composer_draft():
     becomes the food it's a copy of; an amount in the copy's pieces becomes g or ml.
     skipped: the names of custom meals without saved ingredients (e.g. from meals.csv)."""
     user_id = current_user_id()
-    data = json_body()
+    data = json_body(EntryIdsBody)
     draft = []
     skipped = []
     with Session(engine) as db:
-        for entry_id in data.get("entry_ids", []):
+        for entry_id in data.entry_ids:
             entry = own_entry(db, entry_id, user_id)
             item = entry.food_item
             if item.item_type == ItemType.FOOD:

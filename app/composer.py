@@ -9,6 +9,7 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, flash, jsonify, redirect, render_template, request
+from pydantic import BaseModel
 from sqlalchemy import func, null, select
 from sqlalchemy.orm import Session
 
@@ -35,8 +36,10 @@ from db.nutrients import round_to_column
 from app.home import (
     NUTRIENT_LABELS,
     ApiError,
+    FoodAmount,
+    Id,
+    Typed,
     amount_in_grams,
-    as_id,
     current_user_id,
     food_details,
     json_body,
@@ -155,9 +158,9 @@ def parse_number(value, label: str) -> Decimal:
     return number
 
 
-def parse_overrides(given) -> dict[str, Decimal]:
+def parse_overrides(given: dict[str, Typed]) -> dict[str, Decimal]:
     """{code: value} per 100 g / 100 ml of the ingredient; 0 or more."""
-    if not isinstance(given, dict) or not set(given) <= set(NUTRIENT_CODES):
+    if not set(given) <= set(NUTRIENT_CODES):
         raise ApiError(t("Invalid request"))
     overrides = {}
     for code, value in given.items():
@@ -196,6 +199,24 @@ def meal_allergens(ingredients: list[Ingredient]) -> list[FoodAllergen]:
     return [FoodAllergen(allergen_id=a, presence=p) for a, p in presence.items()]
 
 
+class IngredientAmount(FoodAmount):
+    overrides: dict[str, Typed] = {}
+
+
+class MealBody(BaseModel):
+    id: Id | None = None  # None: a new meal
+    name: str | None = None
+    portions: Typed = None
+    meal_type: MealType | None = None
+    brand: str | None = None
+    vegetarian_status: VegetarianStatus = VegetarianStatus.UNKNOWN
+    is_public: bool = False
+    is_favorite: bool = False
+    recipe_steps: list[str] = []
+    info: str | None = None
+    ingredients: list[IngredientAmount] = []
+
+
 @bp.post("/api/meals")
 def save_meal():
     """{id (null = new meal), name, portions, meal_type, brand, vegetarian_status, is_public,
@@ -206,9 +227,9 @@ def save_meal():
     kept as they are (meals imported from meals.csv have values but no ingredients).
     Journal days that already have the meal keep its old values (keep_journal_values)."""
     user_id = current_user_id()
-    data = json_body()
+    data = json_body(MealBody)
     with Session(engine) as db:
-        if data.get("id") is None:
+        if data.id is None:
             meal = FoodItem(
                 item_type=ItemType.MEAL,
                 source=FoodSource.USER,
@@ -217,34 +238,31 @@ def save_meal():
             )
             db.add(meal)
         else:
-            meal = own_custom_meal(db, as_id(data["id"]), user_id)
+            meal = own_custom_meal(db, data.id, user_id)
             if meal is None:
                 raise ApiError(t("Meal not found"), 404)
             keep_journal_values(db, meal)
 
-        meal.name = clean_text(data.get("name"), NAME_MAX, "Name")
+        meal.name = clean_text(data.name, NAME_MAX, "Name")
         if meal.name is None:
             raise ApiError(t("Name can't be empty"))
-        meal.brand = clean_text(data.get("brand"), BRAND_MAX, "Brand")
-        try:
-            meal.meal_type = MealType(data["meal_type"]) if data.get("meal_type") else None
-            meal.vegetarian_status = VegetarianStatus(data.get("vegetarian_status") or "unknown")
-        except ValueError:
-            raise ApiError(t("Invalid type or diet")) from None
-        meal.visibility = Visibility.PUBLIC if data.get("is_public") else Visibility.PRIVATE
+        meal.brand = clean_text(data.brand, BRAND_MAX, "Brand")
+        meal.meal_type = data.meal_type
+        meal.vegetarian_status = data.vegetarian_status
+        meal.visibility = Visibility.PUBLIC if data.is_public else Visibility.PRIVATE
         # null(): SQL NULL, not the JSON value null (the column's CHECK allows only an array or NULL).
-        meal.recipe_steps = [str(s).strip() for s in data.get("recipe_steps") or [] if str(s).strip()] or null()
-        meal.info = clean_text(data.get("info"), 60_000, "Info")  # TEXT column
-        portions = parse_number(data.get("portions"), "Portions")
+        meal.recipe_steps = [s.strip() for s in data.recipe_steps if s.strip()] or null()
+        meal.info = clean_text(data.info, 60_000, "Info")  # TEXT column
+        portions = parse_number(data.portions, "Portions")
         if portions <= 0:
             raise ApiError(t("Portions must be a number greater than 0"))
 
         ingredients = []
-        for given in data.get("ingredients") or []:
-            item = usable_item(db, given.get("food_item_id"), user_id)
+        for given in data.ingredients:
+            item = usable_item(db, given.food_item_id, user_id)
             if item.item_type != ItemType.FOOD:
                 raise ApiError(t("A meal can't contain another meal"))
-            ingredients.append((item, *parse_amount(given, item), parse_overrides(given.get("overrides") or {})))
+            ingredients.append((item, *parse_amount(given, item), parse_overrides(given.overrides)))
 
         meal.ingredients = [
             MealIngredient(
@@ -273,9 +291,9 @@ def save_meal():
         db.flush()  # a new meal gets its id
 
         favorite = db.get(Favorite, (user_id, meal.id))
-        if data.get("is_favorite") and favorite is None:
+        if data.is_favorite and favorite is None:
             db.add(Favorite(user_id=user_id, food_item_id=meal.id))
-        elif not data.get("is_favorite") and favorite is not None:
+        elif not data.is_favorite and favorite is not None:
             db.delete(favorite)
         db.commit()
         return jsonify(id=meal.id)
