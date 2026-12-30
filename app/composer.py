@@ -17,6 +17,7 @@ from db.create_connection import engine
 from db.models import (
     NUTRIENT_CODES,
     AllergenPresence,
+    DailyEntry,
     Favorite,
     FoodAllergen,
     FoodItem,
@@ -35,6 +36,7 @@ from db.models import (
 from db.nutrients import round_to_column
 from app.home import (
     NUTRIENT_LABELS,
+    Amount,
     ApiError,
     FoodAmount,
     Id,
@@ -42,12 +44,16 @@ from app.home import (
     amount_in_grams,
     current_user_id,
     food_details,
+    has_portion,
+    hidden_copy,
     json_body,
     keep_journal_values,
     num,
     nutrients_for,
+    own_entry,
     page_config,
     parse_amount,
+    piece_data,
     usable_item,
     user_targets,
     visible,
@@ -311,4 +317,91 @@ def delete_meal(meal_id: int):
         meal.deleted_at = func.now()
         db.commit()
     flash(t("Meal deleted"))
+    return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Home: a meal's ingredients in one journal entry, changed for that day only
+# ---------------------------------------------------------------------------
+
+@bp.get("/api/entries/<int:entry_id>/ingredients")
+def entry_ingredients(entry_id: int):
+    """The ingredients of a meal in the journal, in the amounts eaten (the recipe scaled to the entry)."""
+    user_id = current_user_id()
+    with Session(engine) as db:
+        entry = own_entry(db, entry_id, user_id)
+        meal = entry.food_item
+        total = sum(amount_in_grams(i.food, i.quantity, i.unit, i.food_piece) for i in meal.ingredients)
+        eaten = amount_in_grams(meal, entry.quantity, entry.unit) / total
+        return jsonify(ingredients=[
+            {
+                "id": i.id,
+                "name": i.food.name,
+                "basis": i.food.nutrition_basis.value,  # these 3 for the unit select (static/common.js)
+                "has_portion": has_portion(i.food),
+                "pieces": [piece_data(p) for p in i.food.pieces],
+                "quantity": num((i.quantity * eaten).quantize(Decimal("0.001"))),
+                "unit": i.unit.value,
+                "food_piece_id": i.food_piece_id,
+            }
+            for i in meal.ingredients
+        ])
+
+
+class DayIngredient(Amount):
+    id: Id  # one of the meal's ingredients (GET above)
+
+
+class DayIngredientsBody(BaseModel):
+    ingredients: list[DayIngredient]
+
+
+@bp.post("/api/entries/<int:entry_id>/ingredients")
+def change_entry_ingredients(entry_id: int):
+    """{ingredients: [{id, quantity, unit, food_piece_id}]}: the amounts eaten; an ingredient left out
+    is removed. The entry moves to a hidden copy of its meal with these ingredients, so the saved
+    meal and other days don't change. In g the entry's amount becomes their weight; in portions it
+    stays and the portion is their weight / the portions."""
+    user_id = current_user_id()
+    data = json_body(DayIngredientsBody)
+    with Session(engine) as db:
+        entry = own_entry(db, entry_id, user_id)
+        meal = entry.food_item
+        current = {i.id: i for i in meal.ingredients}
+        if not data.ingredients:
+            raise ApiError(t("Keep at least one ingredient"))
+        ingredients = []
+        for given in data.ingredients:
+            if given.id not in current:
+                raise ApiError(t("Invalid request"))
+            food, overrides = current[given.id].food, current[given.id].overrides
+            ingredients.append((food, *parse_amount(given, food), {o.nutrient_code: o.value for o in overrides}))
+
+        copy, _ = hidden_copy(meal)
+        copy.ingredients = [
+            MealIngredient(
+                food=food,
+                position=position,
+                quantity=quantity,
+                unit=unit,
+                food_piece=piece,
+                overrides=[MealIngredientOverride(nutrient_code=c, value=v) for c, v in overrides.items()],
+            )
+            for position, (food, quantity, unit, piece, overrides) in enumerate(ingredients, start=1)
+        ]
+        weight = sum(amount_in_grams(food, quantity, unit, piece) for food, quantity, unit, piece, _ in ingredients)
+        for code, value in meal_values(ingredients, weight).items():
+            setattr(copy, code, value)
+        copy.allergens = meal_allergens(ingredients)
+        if entry.unit == QuantityUnit.PORTION:
+            copy.portion_size = (weight / entry.quantity).quantize(Decimal("0.01"))
+        else:
+            entry.quantity = weight.quantize(Decimal("0.001"))
+        db.add(copy)
+        entry.food_item = copy
+        db.flush()
+        # The entry's old item, if it's a hidden copy no journal entry uses any more.
+        if meal.copy_of_id and db.scalar(select(DailyEntry.id).where(DailyEntry.food_item_id == meal.id).limit(1)) is None:
+            db.delete(meal)
+        db.commit()
     return jsonify(ok=True)

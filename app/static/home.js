@@ -116,6 +116,60 @@ function closeSelectWindow() {
     $("selectWindow").hidden = true;
 }
 
+// ---------------------------------------------------------------------------
+// Ingredients window: a meal's ingredients in the journal, in the amounts eaten,
+// changed for this day only (composer.py; the saved meal doesn't change)
+// ---------------------------------------------------------------------------
+
+async function openIngredientsWindow(entry) {
+    let ingredients;
+    try {
+        ({ ingredients } = await api("GET", `/api/entries/${entry.id}/ingredients`));
+    } catch (error) {
+        return showMessage(error.message);
+    }
+    const rows = ingredients.map((ingredient) => {
+        const amount = h("input", { className: "amountInput", inputmode: "decimal", value: String(ingredient.quantity) });
+        const unit = unitSelect(ingredient, unitKey(ingredient.unit, ingredient.food_piece_id));
+        unit.addEventListener("change", () => (amount.value = String(defaultQuantity(unit.value))));
+        const row = { ingredient, amount, unit };
+        const remove = () => {
+            row.el.remove();
+            rows.splice(rows.indexOf(row), 1);
+        };
+        row.el = h("tr", {}, h("td", {}, ingredient.name), h("td", {}, amount), h("td", {}, unit),
+            h("td", {}, h("button", { className: "iconButton", title: t("Remove"), onclick: remove }, "✕")));
+        return row;
+    });
+    const save = async () => {
+        const changed = rows.map(({ ingredient, amount, unit }) => {
+            const quantity = parseAmount(amount.value);
+            amount.classList.toggle("invalid", quantity == null);
+            const { unit: unitName, food_piece_id } = splitUnit(unit.value, ingredient);
+            return { id: ingredient.id, quantity, unit: unitName, food_piece_id };
+        });
+        if (changed.some((i) => i.quantity == null)) return;
+        if (await change("POST", `/api/entries/${entry.id}/ingredients`, { ingredients: changed })) closeIngredientsWindow();
+    };
+
+    const box = $("ingredientsWindow");
+    box.replaceChildren(
+        h("div", { className: "infoHeader" },
+            h("h3", {}, entry.name),
+            h("button", { className: "iconButton", title: t("Close"), onclick: closeIngredientsWindow }, "✕")),
+        h("table", {}, h("tbody", {}, rows.map((row) => row.el))),
+        h("div", { className: "windowButtons" }, h("button", { className: "smallButton", onclick: save }, t("Save"))));
+    box.onkeydown = (event) => {
+        if (event.key === "Enter" && event.target.matches("input")) save(); // no return value: false would block typing
+    };
+    box.hidden = false;
+    rows[0]?.amount.focus();
+}
+
+function closeIngredientsWindow() {
+    $("ingredientsWindow").hidden = true;
+}
+
 // unit: a unit select's value (unitKey)
 async function addFood(item, mealId, quantity, unit) {
     closeInfo();
@@ -279,8 +333,12 @@ function foodLine(entry, meal) {
         ? h("div", { className: "foodDetails" },
             h("div", {}, MACROS.map((code) => nutrientRow(code, entry.nutrients[code]))),
             h("div", { className: "detailButtons" },
-                entry.edit_meal_id
-                    ? h("a", { className: "iconButton", href: `/compose-meal?meal=${entry.edit_meal_id}`, title: t("Edit custom meal") }, "✎")
+                entry.has_ingredients
+                    ? h("button", {
+                        className: "iconButton ingredientsButton",
+                        title: t("Change ingredients for this day"),
+                        onclick: () => openIngredientsWindow(entry),
+                    }, "✎")
                     : null,
                 h("button", {
                     className: `iconButton favorite${entry.is_favorite ? " on" : ""}`,
@@ -536,6 +594,7 @@ document.addEventListener("click", (event) => {
     if (!document.contains(target)) return; // the click re-rendered what it was on
     if (menu && !menu.contains(target) && !target.closest(".menuAnchor")) closeMenu();
     if (!target.closest("#selectWindow, .selectButton")) closeSelectWindow();
+    if (!target.closest("#ingredientsWindow, .ingredientsButton")) closeIngredientsWindow();
     if (isEditing() && !target.closest(".editing, #journalAction")) cancelEditing();
 });
 
@@ -543,6 +602,7 @@ document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     closeMenu();
     closeSelectWindow();
+    closeIngredientsWindow();
 });
 
 $("dateLabel").textContent = dateLabel(state.date);

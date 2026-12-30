@@ -166,3 +166,9 @@ export async function api(method, url, body) {
     if (!response.ok) throw new Error(data.error || t("Something went wrong, please try again."));
     return data;
 }
+
+// A click anywhere closes the open navigation menu (layout.html); a click on ☰ toggles it as usual.
+document.addEventListener("click", (event) => {
+    const navigation = $("navigation");
+    if (navigation?.open && !event.target.closest("#navigation summary")) navigation.open = false;
+});

@@ -8,7 +8,8 @@ import {
 
 const TILE_LABELS = { kcal: "Kcal", protein_g: "Protein", fat_g: "Fats", carbohydrates_g: "Carbs", fibre_g: "Fibre" };
 const DIETS = { vegan: "Vegan", vegetarian: "Vegetarian", non_vegetarian: "Non-vegetarian", unknown: "Unknown" };
-const SHORT_LABELS = { monounsaturated_fat_g: "Mono fats", polyunsaturated_fat_g: "Poly fats" }; // in the Food info window
+// In the Food info window and the composer's override window
+export const SHORT_LABELS = { monounsaturated_fat_g: "Mono fats", polyunsaturated_fat_g: "Poly fats" };
 
 const state = {
     search: { q: "", categories: new Set(), types: new Set(), favorites: false, sort: "", dir: "desc" },
@@ -119,10 +120,11 @@ export async function setFavorite(id, on) {
     await hooks.onFavorite?.(id, on);
 }
 
-// item: a Tile's item, or {id, entryId} for a food in Home's journal (shown for the amount eaten).
+// item: a Tile's item, {id, entryId} for a food in Home's journal (shown for the amount eaten),
+// or {id, key, amount} for a composer ingredient (shown for its amount in the meal).
 export async function toggleInfo(item, tileEl) {
     hooks.hidePopups?.();
-    const key = item.entryId ? `entry${item.entryId}` : item.id;
+    const key = item.key ?? (item.entryId ? `entry${item.entryId}` : item.id);
     if (state.info?.key === key) return closeInfo();
     state.info = { key };
     let info;
@@ -133,6 +135,7 @@ export async function toggleInfo(item, tileEl) {
         return closeInfo();
     }
     if (state.info?.key !== key) return; // another Tile was clicked meanwhile
+    if (item.amount) info.amount = item.amount;
     state.info = { ...info, key };
     const box = $("infoWindow");
     box.replaceChildren(...infoContent(info));
@@ -149,10 +152,11 @@ export function closeInfo() {
     document.querySelectorAll(".active").forEach((el) => el.classList.remove("active"));
 }
 
-// Puts a pop-up next to a Tile, on the side with more room, inside the results window.
+// Puts a pop-up next to a Tile, on the side with more room, inside the element it's positioned in
+// (the results window; on the composer the whole left side).
 export function placeNextTo(box, tileEl) {
     const GAP = 10;
-    const panel = $("foods").getBoundingClientRect();
+    const panel = box.offsetParent.getBoundingClientRect();
     const tile = tileEl.getBoundingClientRect();
     const goRight = panel.right - tile.right >= tile.left - panel.left;
     const left = (goRight ? tile.right + GAP : tile.left - GAP - box.offsetWidth) - panel.left;
@@ -217,11 +221,16 @@ function infoContent(info) {
     return [
         h("div", { className: "infoHeader" },
             h("h3", {}, info.name),
-            h("button", {
-                className: `iconButton favorite${info.is_favorite ? " on" : ""}`,
-                title: t("Favorite"),
-                onclick: () => setFavorite(info.live_id, !state.info.is_favorite),
-            }, "♥")),
+            h("div", { className: "detailButtons" },
+                // A journal food that is the user's own custom meal (home.py)
+                info.edit_meal_id
+                    ? h("a", { className: "iconButton", href: `/compose-meal?meal=${info.edit_meal_id}`, title: t("Edit custom meal") }, "✎")
+                    : null,
+                h("button", {
+                    className: `iconButton favorite${info.is_favorite ? " on" : ""}`,
+                    title: t("Favorite"),
+                    onclick: () => setFavorite(info.live_id, !state.info.is_favorite),
+                }, "♥"))),
         h("dl", { className: "infoFacts" }, facts.map(([label, value]) => [h("dt", {}, label), h("dd", {}, value)])),
         grid,
         info.ingredients.length

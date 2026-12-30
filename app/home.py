@@ -351,17 +351,14 @@ def add_entry(
 NOT_COPIED = {"id", "created_at", "updated_at", "barcode", "off_barcode", "deleted_at", "copy_of_id"}
 
 
-def keep_journal_values(db: Session, item: FoodItem) -> None:
-    """Call before changing an item: if it's in journals, those entries move to a hidden copy of
-    the item as it is now (with its pieces, ingredients and allergens), so old days don't change.
-    The copy is deleted (not found by search) and copy_of_id leads back to the item."""
-    entries = db.scalars(select(DailyEntry).where(DailyEntry.food_item_id == item.id)).all()
-    if not entries:
-        return
+def hidden_copy(item: FoodItem) -> tuple[FoodItem, dict[int, FoodPiece]]:
+    """A copy of the item as it is now (with its pieces, ingredients and allergens) for journal entries.
+    The copy is deleted (not found by search) and copy_of_id leads back to the live item.
+    Also returns {the item's piece id: the copy's piece}."""
     copy = FoodItem(
         **{c.key: getattr(item, c.key) for c in FoodItem.__table__.columns if c.key not in NOT_COPIED},
         deleted_at=func.now(),
-        copy_of_id=item.id,
+        copy_of_id=item.copy_of_id or item.id,
     )
     if item.recipe_steps is None:
         copy.recipe_steps = null()  # SQL NULL, not JSON null (the column's CHECK allows only an array)
@@ -376,6 +373,16 @@ def keep_journal_values(db: Session, item: FoodItem) -> None:
         for i in item.ingredients
     ]
     copy.allergens = [FoodAllergen(allergen_id=a.allergen_id, presence=a.presence) for a in item.allergens]
+    return copy, pieces
+
+
+def keep_journal_values(db: Session, item: FoodItem) -> None:
+    """Call before changing an item: if it's in journals, those entries move to a hidden copy of
+    the item as it is now, so old days don't change."""
+    entries = db.scalars(select(DailyEntry).where(DailyEntry.food_item_id == item.id)).all()
+    if not entries:
+        return
+    copy, pieces = hidden_copy(item)
     db.add(copy)
     for entry in entries:
         entry.food_item = copy
@@ -529,9 +536,10 @@ def entry_food_info(entry_id: int):
     with Session(engine) as db:
         entry = own_entry(db, entry_id, user_id)
         item = entry.food_item
-        is_favorite = db.get(Favorite, (user_id, item.copy_of_id or item.id)) is not None
+        live = db.get(FoodItem, item.copy_of_id) if item.copy_of_id else item
+        is_favorite = db.get(Favorite, (user_id, live.id)) is not None
         amount = {"quantity": num(entry.quantity), "unit": entry.unit.value, "piece": piece_data(entry.food_piece)}
-        return jsonify(food_details(item, is_favorite, user_id) | {"amount": amount})
+        return jsonify(food_details(item, is_favorite, user_id) | {"amount": amount, "edit_meal_id": edit_meal_id(live, user_id)})
 
 
 @bp.post("/api/favorites/<int:item_id>")
@@ -558,17 +566,24 @@ def remove_favorite(item_id: int):
 # The selected day: hearts, micros, journal
 # ---------------------------------------------------------------------------
 
+def edit_meal_id(live: FoodItem, user_id: int) -> int | None:
+    """For "Edit custom meal": the meal's id if it's the user's own and not deleted. live: not a hidden copy."""
+    is_own_meal = live.item_type == ItemType.MEAL and live.owner_user_id == user_id and live.deleted_at is None
+    return live.id if is_own_meal else None
+
+
 def journal_entry(db: Session, entry: DailyEntry, favorites: set[int], user_id: int) -> dict:
     """A food in the journal. Its item can be a hidden copy (keep_journal_values): favorites and
-    "Edit custom meal" (edit_meal_id: the user's own meal) are on the item it's a copy of (live_id)."""
+    "Edit custom meal" (edit_meal_id) are on the item it's a copy of (live_id).
+    has_ingredients: a meal whose ingredients can be changed for this day (composer.py)."""
     item = entry.food_item
     live = db.get(FoodItem, item.copy_of_id) if item.copy_of_id else item
-    is_own_meal = live.item_type == ItemType.MEAL and live.owner_user_id == user_id and live.deleted_at is None
     return {
         "id": entry.id,
         "food_item_id": item.id,
         "live_id": live.id,
-        "edit_meal_id": live.id if is_own_meal else None,
+        "edit_meal_id": edit_meal_id(live, user_id),
+        "has_ingredients": bool(item.ingredients),
         "name": item.name,
         "item_type": item.item_type.value,
         "quantity": num(entry.quantity),

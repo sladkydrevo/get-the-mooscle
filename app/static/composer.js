@@ -2,9 +2,10 @@
 // as a whole with POST /api/meals (composer.py).
 
 import {
-    $, h, api, parseAmount, baseUnit, unitSelect, unitKey, splitUnit, sumNutrients, showMessage, suggestBrands, t, CONFIG,
+    $, h, api, parseAmount, baseUnit, defaultQuantity, unitSelect, unitKey, splitUnit, sumNutrients, showMessage, suggestBrands,
+    t, CONFIG,
 } from "./common.js";
-import { initSearch, tileItem, closeInfo } from "./search.js";
+import { initSearch, tileItem, toggleInfo, closeInfo, SHORT_LABELS } from "./search.js";
 import { renderHearts, renderMicros } from "./hearts.js";
 
 const DRAFT_KEY = "composerDraft"; // ingredients from Home's "Create custom meal"
@@ -110,9 +111,12 @@ function ingredientRow(ingredient, index) {
     const unit = unitSelect(ingredient.food, ingredient.unit);
     unit.addEventListener("change", () => {
         ingredient.unit = unit.value;
+        ingredient.quantity = String(defaultQuantity(unit.value)); // like in the journal: 1 piece or portion, 100 g or ml
+        quantity.value = ingredient.quantity;
+        quantity.classList.remove("invalid");
         changed();
     });
-    return h("tr", {},
+    return h("tr", { onclick: (event) => opensInfo(event.target) && showInfo(ingredient, index, event.currentTarget) },
         h("td", { className: "ingredientName", title: ingredient.food.name }, ingredient.food.name),
         h("td", {}, quantity),
         h("td", {}, unit),
@@ -132,6 +136,17 @@ function ingredientRow(ingredient, index) {
                     changed();
                 },
             }, "✕"))));
+}
+
+// A click on an ingredient row (not on its fields or buttons) opens the Food info window,
+// with the values of its amount in the meal (without the overrides).
+const opensInfo = (target) => target.closest("#ingredientRows tr") && !target.closest("button, input, select");
+
+function showInfo(ingredient, index, row) {
+    const quantity = parseAmount(ingredient.quantity);
+    const { unit, piece } = splitUnit(ingredient.unit, ingredient.food);
+    const amount = quantity == null ? null : { quantity, unit, piece }; // a wrong Qty: per 100 g/ml, like a Tile
+    toggleInfo({ id: ingredient.food.id, key: `ingredient${index}`, amount }, row);
 }
 
 async function addIngredient(item) {
@@ -195,7 +210,8 @@ function overrideField(ingredient, n) {
             changed();
         },
     });
-    return h("div", { className: "nutrientRow" }, h("span", {}, n.label), h("span", {}, input, ` ${n.unit}`));
+    const label = SHORT_LABELS[n.code] ? t(SHORT_LABELS[n.code]) : n.label;
+    return h("div", { className: "nutrientRow" }, h("span", {}, label), h("span", {}, input, h("span", { className: "overrideUnit" }, n.unit)));
 }
 
 // ---------------------------------------------------------------------------
@@ -434,4 +450,5 @@ renderToggles();
 renderIngredients();
 renderValues();
 if (!CONFIG.meal) loadDraft();
-initSearch({ onSelect: addIngredient, foodsOnly: true });
+$("composerLeft").append($("infoWindow")); // the Food info window can use the whole left side
+initSearch({ onSelect: addIngredient, foodsOnly: true, opensInfo });
